@@ -223,3 +223,33 @@ describe("verifyCase: 등기명의인표시변경 서류 (2026-11-09 사용자 �
     expect(status(rs, "rank")).toEqual(["needs_review"]);
   });
 });
+
+describe("verifyCase: 소재지를 못 읽었을 때 까닭을 알려 준다 (2026-12-03)", () => {
+  it("표제부는 찾았는데 주소 모양을 몰라봤으면 그렇게 알린다", () => {
+    const r = reg([mortgage()]);
+    r.properties = [{ location: o(null), lotNumber: o(null), unitNumber: o("제8층 제씨-809호"), area: o("80㎡") }];
+    r.addressIssue = "noAddressShape";
+    const rs = verifyCase(hwp(), r);
+    const location = rs.find((x) => x.key === "location")!;
+    expect(location.status).toBe("unreadable");
+    expect(location.reason).toContain("주소 형태를 인식하지 못했습니다");
+    expect(summarizeCase(rs)).toBe("needs_review");
+  });
+
+  it("표제부를 못 찾았으면 표제부를 찾지 못했다고 알린다", () => {
+    const r = reg([mortgage()]);
+    r.properties = [{ location: o(null), lotNumber: o(null), unitNumber: o(""), area: o(null) }];
+    r.addressIssue = "noTitle";
+    expect(verifyCase(hwp(), r).find((x) => x.key === "location")!.reason).toContain("표제부(부동산 표시)를 찾지 못했습니다");
+  });
+
+  it("한글 서류 쪽에서 못 읽은 것이면 등기부를 탓하지 않는다", () => {
+    const h = hwp();
+    h.properties = [{ location: v(null), lotNumber: v("255-1"), unitNumber: v("제8층 제씨-809호"), area: v("80㎡") }];
+    const r = reg([mortgage()]);
+    r.addressIssue = "noAddressShape";
+    const location = verifyCase(h, r).find((x) => x.key === "location")!;
+    expect(location.status).toBe("unreadable");
+    expect(location.reason).toContain("한글 서류");
+  });
+});

@@ -165,7 +165,22 @@ function comparePropertyPair(
   reg: PropertyEntry,
   index: number,
 ): FieldResult[] {
-  return PROPERTY_FIELD_KEYS.map((k) => ({ ...compareField(k, hwp[k], reg[k]), index }));
+  // 소재지: 등기부 표제부에 「[도로명주소] …」가 있으면 그 주소와 같아도 일치로 본다 (2026-12-03)
+  const location = compareField("location", hwp.location, reg.location, { registryAlt: [reg.roadLocation, reg.roadAddress] });
+  // 신청서를 도로명으로 적어 소재지가 도로명과 맞은 건은, 지번도 도로명의 번호와 맞춰 본다
+  const viaRoad = location.status === "match" && !sameAddress(hwp.location, reg.location);
+  const lotNumber = compareField("lotNumber", hwp.lotNumber, reg.lotNumber, viaRoad ? { registryAlt: [reg.roadNumber] } : {});
+  return [
+    { ...location, index },
+    { ...lotNumber, index },
+    ...(["unitNumber", "area"] as const).map((k) => ({ ...compareField(k, hwp[k], reg[k]), index })),
+  ];
+}
+
+/** 두 값이 같은 주소인지 (주소 정규화 후 비교) */
+function sameAddress(a: ExtractedValue | undefined, b: ExtractedValue | undefined): boolean {
+  if (!a?.value || !b?.value) return false;
+  return toComparable("address", a.value) === toComparable("address", b.value);
 }
 
 /** 한쪽에만 있는 부동산의 4개 칸을 같은 상태로 만든다. */
@@ -209,7 +224,9 @@ export function compareProperties(
 
   // 1) 같은 부동산끼리 짝
   hwpKeys.forEach((h, i) => {
-    const j = h === null ? -1 : regKeys.findIndex((r, idx) => !usedReg.has(idx) && r === h);
+    let j = h === null ? -1 : regKeys.findIndex((r, idx) => !usedReg.has(idx) && r === h);
+    // 신청서를 도로명으로 적어 소재지가 등기부의 도로명주소와 같은 부동산과도 짝짓는다 (2026-12-03)
+    if (j === -1) j = registryList.findIndex((r, idx) => !usedReg.has(idx) && sameAddress(hwpList[i].location, r.roadLocation) && propertyKind(hwpList[i]) !== null && propertyKind(hwpList[i]) === propertyKind(r));
     if (j === -1) {
       leftoverHwp.push(i);
       return;

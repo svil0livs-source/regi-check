@@ -9,6 +9,7 @@
 // 찾지 못한 항목은 추측하지 않고 null(읽지 못함).
 
 import type { DocumentFields, ExtractedValue, MortgageEntry, PropertyEntry } from "@/types/verification";
+import { extractSiteAddress, extractSiteAddressFromLines, findAddresses, findLocationChains, type SiteAddress } from "./siteAddress";
 
 const read = (value: string | undefined | null): ExtractedValue => ({ value: value ?? null });
 
@@ -23,6 +24,30 @@ const splitNames = (s: string | undefined | null): ExtractedValue[] => {
 
 const UNREAD_PROPERTY = (): PropertyEntry => ({ location: read(null), lotNumber: read(null), unitNumber: read(null), area: read(null) });
 const UNREAD_MORTGAGE = (): MortgageEntry => ({ receiptNumber: read(null), registrationDate: read(null), rank: read(null) });
+
+/**
+ * 한글 서류의 주소 칸 값. 소재지 주소는 등기부와 같은 추출기(siteAddress.ts)로 읽으므로
+ * 「1.」·「소재지 :」 같은 앞 접두어가 값에 섞이지 않는다 (2026-12-03).
+ * 도로명으로만 적힌 신청서는 도로명 부분을 소재지로, 번호를 지번으로 본다 (등기부의 같은 도로명과 맞춘다).
+ */
+const addressOf = (site: SiteAddress): { location: string | null; lotNumber: string | null } => ({
+  location: site.location ?? site.roadLocation,
+  lotNumber: site.lotNumber ?? site.roadNumber,
+});
+
+/** 주소가 들어 있을 수 있는 줄인지 (도로명주소 표시줄·건물 번호줄은 주소가 아니다) */
+const isAddressLine = (l: string) => !/^\s*\[?\s*도로명\s*주소\s*\]/u.test(l) && !/건물의\s*번호\s*:/u.test(l);
+
+/**
+ * 여러 줄에서 소재지·지번. 지번이 다음 줄로 넘어가 번호 없이 소재지만 읽힌 줄도 살린다
+ * (한글 서류는 칸이 좁아 주소가 두 줄로 감기는 일이 있다).
+ */
+function siteOfLines(lines: string[], maxWindow = 2): { location: string | null; lotNumber: string | null } {
+  const numbered = addressOf(extractSiteAddressFromLines(lines, maxWindow));
+  if (numbered.location) return numbered;
+  const chain = findLocationChains(lines.join("  ")).find((c) => !/(?:로|길)$/u.test(c.chain.replace(/\s+/gu, "")));
+  return { location: chain?.chain ?? null, lotNumber: null };
+}
 
 /** 이 양식의 칸 이름들 (빈 양식에서 다음 칸 이름을 값으로 잘못 읽지 않도록) */
 const LABELS = new Set(["채권양도인", "채권양수인", "채무자", "이전할근저당권", "부동산의표시", "등기원인과그연월일", "등기의목적"]);
@@ -49,8 +74,8 @@ function parseProperties(paras: string[]): PropertyEntry[] {
     const block = area.slice(s + 1, starts[n + 1] ?? area.length).filter(Boolean);
     const plain = /(건\s*물|토\s*지)$/.exec(area[s]);
     if (plain) return parsePlainProperty(/토/.test(plain[1]) ? "land" : "building", block);
-    // 첫 줄: "경기도 성남시 분당구 서현동 255-1" → 소재지 / 지번
-    const m = /^(.+?[동리가로])\s+(산?\d+(?:-\d+)?)(?:번지)?(?:\s+.*)?$/.exec(block[0] ?? "");
+    // 첫 줄: "경기도 성남시 분당구 서현동 255-1" → 소재지 / 지번 (도로명·읍·면·산 지번·무띄어쓰기도 읽는다)
+    const site = siteOfLines(block.filter(isAddressLine).slice(0, 4));
     // "1. 건물의 번호 : 제8층 제씨-809호[고유번호:…]" → "제8층 제씨-809호"
     const unitLine = block.find((l) => /건물의\s*번호\s*:/.test(l));
     const unit = unitLine?.replace(/^.*건물의\s*번호\s*:\s*/, "").replace(/\[.*$/, "").trim();
@@ -60,8 +85,8 @@ function parseProperties(paras: string[]): PropertyEntry[] {
     const ai = block.findIndex((l) => /구조\s*및\s*면적\s*:/.test(l));
     const areaValue = ai === -1 ? undefined : (AREA_RE.exec(block[ai]) ?? (/^[\d.,]+\s*(?:㎡|m²|m2|제곱미터)$/.test(block[ai + 1] ?? "") ? AREA_RE.exec(block[ai + 1]) : null))?.[1];
     return {
-      location: read(m?.[1]),
-      lotNumber: read(m?.[2]),
+      location: read(site.location),
+      lotNumber: read(site.lotNumber),
       unitNumber: read(unit || null),
       area: read(areaValue),
     };
@@ -75,15 +100,18 @@ const PLAIN_AREA = "[\\d.,]+\\s*(?:㎡|m²|m2|제곱미터)";
  *   건물: "고유번호[…]" / "서울특별시 ○구 ○동 123-4" / 건물 이름 / [도로명주소]… / 구조 줄 / "1층 51.36㎡" … (층마다 한 줄)
  *   토지: "고유번호[…]" / "서울특별시 ○구 ○동 123-4 대 210.5㎡" (지목·면적이 다음 줄에 있기도 함)
  * 호수는 없으므로 빈 값으로 둔다(등기부도 빈 값). 건물 면적은 층별 면적 전부를 "1층 51.36㎡, 2층 50.1㎡"로 잇는다.
+ * 소재지 주소는 siteAddress.ts 추출기가 읽는다 (읍·면·산 지번·도로명·무띄어쓰기 포함, 2026-12-03).
  */
 function parsePlainProperty(kind: "land" | "building", block: string[]): PropertyEntry {
   const lines = block.filter((l) => !/^고유번호/.test(l) && !/^\[도로명주소\]/.test(l));
-  const re = new RegExp(`^(.+?[동리가읍면로])\\s+((?:산\\s*)?\\d+(?:-\\d+)?)(?:번지)?(?:\\s+(.*))?$`);
-  const at = lines.findIndex((l) => re.test(l));
-  const m = at === -1 ? null : re.exec(lines[at]);
+  const site = siteOfLines(lines, 3);
+  // 소재지 줄에서 주소 뒤에 붙은 나머지(「대 210.5㎡」 등)
+  const at = lines.findIndex((l) => !!addressOf(extractSiteAddress(l)).location);
+  const hit = at === -1 ? undefined : findAddresses(lines[at])[0];
+  const rest = hit ? lines[at].slice(hit.end) : "";
   let area: string | undefined;
   if (kind === "land") {
-    area = m?.[3] ? new RegExp(`(${PLAIN_AREA})$`).exec(m[3])?.[1] : undefined;
+    area = new RegExp(`(${PLAIN_AREA})$`).exec(rest)?.[1];
     // 지목·면적이 소재지 다음 줄에 따로 있기도 하다 (2026-11-09 실제 서류: "경기도 ○시 ○동 208-28" / "대 210㎡")
     const next = at === -1 ? undefined : lines[at + 1];
     if (!area && next) area = new RegExp(`^[가-힣]{1,4}\\s*(${PLAIN_AREA})$`).exec(next)?.[1];
@@ -94,7 +122,7 @@ function parsePlainProperty(kind: "land" | "building", block: string[]): Propert
     });
     area = floors.length ? floors.join(", ") : undefined;
   }
-  return { location: read(m?.[1]), lotNumber: read(m?.[2]), unitNumber: read(m ? "" : null), area: read(area) };
+  return { location: read(site.location), lotNumber: read(site.lotNumber), unitNumber: read(at === -1 ? null : ""), area: read(area) };
 }
 
 /** "2020년03월13일 접수 제14475호 순위 제3번으로 등기한 …" → 근저당권마다 접수일·접수번호·순위 */

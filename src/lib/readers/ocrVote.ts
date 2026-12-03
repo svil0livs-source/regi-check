@@ -164,17 +164,41 @@ const unsureMortgage = (m: RegistryMortgage): RegistryMortgage => ({
 });
 
 type Prop = RegistryRead["properties"][number];
+/** 표제부에 함께 적힌 도로명주소 (2026-12-03): 읽기마다 있을 수도 없을 수도 있으니, 있는 읽기끼리 다수결하고
+ * 과반의 읽기에 없었으면 확신 없음으로 둔다 (없는 것을 있는 것으로 만들지 않는다). */
+function voteRoad(items: Prop[]): Pick<Prop, "roadAddress" | "roadLocation" | "roadNumber"> {
+  const has = (v: OcrValue | undefined): v is OcrValue => !!v && v.text !== null;
+  const address = items.map((p) => p.roadAddress).filter(has);
+  if (address.length === 0) return {};
+  const voted = voteValue(address);
+  if (address.length * 2 <= items.length) voted.uncertain = true;
+  const location = items.map((p) => p.roadLocation).filter(has);
+  const number = items.map((p) => p.roadNumber).filter(has);
+  return {
+    roadAddress: voted,
+    roadLocation: location.length ? voteValue(location) : { text: null, uncertain: voted.uncertain },
+    roadNumber: number.length ? voteValue(number) : { text: null, uncertain: voted.uncertain },
+  };
+}
 const voteProp = (items: Prop[]): Prop => ({
   location: voteValue(items.map((p) => p.location)),
   lotNumber: voteValue(items.map((p) => p.lotNumber)),
   unitNumber: voteValue(items.map((p) => p.unitNumber)),
   area: voteValue(items.map((p) => p.area)),
+  ...voteRoad(items),
 });
 const unsureProp = (p: Prop): Prop => ({
   location: unsure(p.location),
   lotNumber: unsure(p.lotNumber),
   unitNumber: unsure(p.unitNumber),
   area: unsure(p.area),
+  ...(p.roadAddress || p.roadLocation || p.roadNumber
+    ? {
+        roadAddress: p.roadAddress ? unsure(p.roadAddress) : p.roadAddress,
+        roadLocation: p.roadLocation ? unsure(p.roadLocation) : p.roadLocation,
+        roadNumber: p.roadNumber ? unsure(p.roadNumber) : p.roadNumber,
+      }
+    : {}),
 });
 
 /** 여러 번 읽은 결과를 하나로 합친다 */
@@ -185,6 +209,7 @@ export function voteRegistryReads(reads: RegistryRead[]): RegistryRead {
     properties: voteList(reads.map((r) => r.properties), voteProp, unsureProp),
     owners: voteNameList(reads.map((r) => r.owners)),
     mortgages: voteMortgages(reads.map((r) => r.mortgages)),
+    addressIssue: reads.find((r) => r.addressIssue)?.addressIssue,
   };
 }
 

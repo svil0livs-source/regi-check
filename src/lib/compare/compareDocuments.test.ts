@@ -197,3 +197,44 @@ describe("compareDocuments + summarizeCase: 건 전체 (2026-11-06 양도증서 
     expect(summarizeCase(compareDocuments(hwp, base()))).toBe("mismatch_found");
   });
 });
+
+// ── 소재지 표기 차이 (2026-12-03 사용자 요청) ──────────────────────
+describe("소재지 비교: 시·도 축약과 도로명↔지번", () => {
+  const withRoad = (p: PropertyEntry, roadAddress: string, roadLocation: string, roadNumber: string): PropertyEntry => ({
+    ...p,
+    roadAddress: v(roadAddress),
+    roadLocation: v(roadLocation),
+    roadNumber: v(roadNumber),
+  });
+
+  it("시·도 축약·정식 표기는 같은 값 (서울 ↔ 서울특별시, 경기 ↔ 경기도)", () => {
+    const reg = prop("서울특별시 강남구 역삼동", "123-4", "101동 1001호", "84.97㎡");
+    expect(statuses(compareProperties([prop("서울 강남구 역삼동", "123-4", "101동 1001호", "84.97㎡")], [reg]))).toEqual(Array(4).fill("match"));
+    expect(statuses(compareProperties([prop("경기 성남시 분당구 정자동", "7", "", "80㎡")], [prop("경기도 성남시 분당구 정자동", "7", "", "80㎡")]))).toEqual(Array(4).fill("match"));
+  });
+
+  it("신청서를 도로명으로 적었어도 등기부의 도로명주소와 같으면 일치", () => {
+    const reg = withRoad(prop("경기도 이천시 부발읍 신둔리", "123-4", "", "80㎡"), "경기도 이천시 부발읍 예시로 12", "경기도 이천시 부발읍 예시로", "12");
+    const hwp = prop("경기도 이천시 부발읍 예시로", "12", "", "80㎡");
+    expect(statuses(compareProperties([hwp], [reg]))).toEqual(Array(4).fill("match"));
+  });
+
+  it("도로명주소가 없으면 지번주소와 다르므로 불일치 (추측하지 않는다)", () => {
+    const reg = prop("경기도 이천시 부발읍 신둔리", "123-4", "", "80㎡");
+    const hwp = prop("경기도 이천시 부발읍 예시로", "12", "", "80㎡");
+    expect(statuses(compareProperties([hwp], [reg]))).toEqual(["mismatch", "mismatch", "match", "match"]);
+  });
+
+  it("소재지가 실제로 다르면 그대로 불일치", () => {
+    const reg = prop("경기도 이천시 부발읍 신둔리", "123-4", "", "80㎡");
+    expect(statuses(compareProperties([prop("경기도 이천시 부발읍 신둔리", "123-5", "", "80㎡")], [reg]))).toEqual(["match", "mismatch", "match", "match"]);
+    expect(statuses(compareProperties([prop("경기도 이천시 부발읍 신둔리", "123-4", "", "80㎡")], [reg]))).toEqual(Array(4).fill("match"));
+  });
+
+  it("건보다 도로명주소의 확신이 낮으면 일치로 단정하지 않는다", () => {
+    const reg = withRoad(prop("경기도 이천시 부발읍 신둔리", "123-4", "", "80㎡"), "경기도 이천시 부발읍 예시로 12", "경기도 이천시 부발읍 예시로", "12");
+    reg.roadAddress = { value: "경기도 이천시 부발읍 예시로 12", lowConfidence: true };
+    reg.roadLocation = { value: "경기도 이천시 부발읍 예시로", lowConfidence: true };
+    expect(statuses(compareProperties([prop("경기도 이천시 부발읍 예시로", "12", "", "80㎡")], [reg]))[0]).toBe("needs_review");
+  });
+});

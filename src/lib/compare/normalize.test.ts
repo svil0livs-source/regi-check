@@ -1,6 +1,7 @@
 // 정규화 규칙 시험: 같다고 볼 것(공백·쉼표·한자)과 같다고 보면 안 되는 것을 함께 확인한다.
 import { describe, expect, it } from "vitest";
 import {
+  normalizeAddress,
   normalizeAmount,
   normalizeArea,
   normalizeLotNumber,
@@ -140,5 +141,49 @@ describe("normalizeArea: 일반건물 층별 면적 (2026-11-09)", () => {
     expect(normalizeArea("1층 51.36㎡, 2층 50.10㎡")).toBe(normalizeArea("1층 51.36m2, 2층 50.1㎡"));
     expect(normalizeArea("1층 51.36㎡, 2층 50.1㎡")).not.toBe(normalizeArea("1층 51.36㎡, 2층 50.2㎡"));
     expect(normalizeArea("1층 51.36㎡")).not.toBe(normalizeArea("1층 51.36㎡, 2층 50.1㎡"));
+  });
+});
+
+// 2026-12-03 사용자 요청: 시·도 축약 표기를 같은 값으로 본다
+describe("normalizeAddress", () => {
+  it("시·도를 정식 표기로 모은다 (17개)", () => {
+    const same = [
+      ["서울", "서울특별시"],
+      ["부산", "부산광역시"],
+      ["대구", "대구광역시"],
+      ["인천", "인천광역시"],
+      ["광주", "광주광역시"],
+      ["대전", "대전광역시"],
+      ["울산", "울산광역시"],
+      ["세종", "세종특별자치시"],
+      ["경기", "경기도"],
+      ["강원", "강원특별자치도"],
+      ["충북", "충청북도"],
+      ["충남", "충청남도"],
+      ["전북", "전북특별자치도"],
+      ["전남", "전라남도"],
+      ["경북", "경상북도"],
+      ["경남", "경상남도"],
+      ["제주", "제주특별자치도"],
+    ] as const;
+    for (const [short, full] of same) {
+      expect(normalizeAddress(`${short} 가상시 나라동`), short).toBe(normalizeAddress(`${full} 가상시 나라동`));
+    }
+  });
+
+  it("옛 이름·시 표기도 정식 표기와 같게 본다", () => {
+    expect(normalizeAddress("강원도 가상시 나라동")).toBe(normalizeAddress("강원특별자치도 가상시 나라동"));
+    expect(normalizeAddress("전라북도 가상시 나라동")).toBe(normalizeAddress("전북특별자치도 가상시 나라동"));
+    expect(normalizeAddress("서울시 강남구 역삼동")).toBe(normalizeAddress("서울특별시 강남구 역삼동"));
+  });
+
+  it("공백·구두점 차이는 같은 값, 다른 동은 다른 값", () => {
+    expect(normalizeAddress("서울특별시 강남구 역삼동.")).toBe(normalizeAddress("서울특별시  강남구 역삼동"));
+    expect(normalizeAddress("경기도 성남시 분당구 정자동")).not.toBe(normalizeAddress("경기도 성남시 분당구 정자1동"));
+  });
+
+  it("맨 앞의 시·도만 바꾼다 (「경기도 광주시」의 광주시는 그대로)", () => {
+    expect(normalizeAddress("경기도 광주시 초월읍")).toBe(normalizeAddress("경기도 광주시 초월읍"));
+    expect(normalizeAddress("경기도 광주시 초월읍")).not.toBe(normalizeAddress("광주광역시 초월읍"));
   });
 });

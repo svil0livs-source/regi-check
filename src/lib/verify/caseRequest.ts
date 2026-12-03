@@ -149,13 +149,27 @@ function mortgage(v: unknown): RegistryMortgage | null {
 function registryProperty(v: unknown): RegistryRead["properties"][number] | null {
   if (!isObj(v)) return null;
   const location = ocrValue(v.location), lotNumber = ocrValue(v.lotNumber), unitNumber = ocrValue(v.unitNumber), area = ocrValue(v.area);
-  return location && lotNumber && unitNumber && area ? { location, lotNumber, unitNumber, area } : null;
+  if (!location || !lotNumber || !unitNumber || !area) return null;
+  // 표제부에 함께 적힌 도로명주소는 있을 때만 받는다 (2026-12-03). 모양이 틀리면 없는 것으로 본다
+  const road = { roadAddress: ocrValue(v.roadAddress), roadLocation: ocrValue(v.roadLocation), roadNumber: ocrValue(v.roadNumber) };
+  return {
+    location,
+    lotNumber,
+    unitNumber,
+    area,
+    ...(road.roadAddress ? { roadAddress: road.roadAddress } : {}),
+    ...(road.roadLocation ? { roadLocation: road.roadLocation } : {}),
+    ...(road.roadNumber ? { roadNumber: road.roadNumber } : {}),
+  };
 }
 
 function registryRead(v: unknown): RegistryRead | null {
   if (!isObj(v)) return null;
   const properties = list(v.properties, registryProperty), owners = list(v.owners, ocrValue), mortgages = list(v.mortgages, mortgage);
-  return properties && owners && mortgages ? { properties, owners, mortgages } : null;
+  if (!properties || !owners || !mortgages) return null;
+  // 소재지를 못 읽은 까닭 (2026-12-03): 정해진 두 가지만 받는다
+  const issue = v.addressIssue === "noTitle" || v.addressIssue === "noAddressShape" ? v.addressIssue : undefined;
+  return { properties, owners, mortgages, ...(issue ? { addressIssue: issue } : {}) };
 }
 
 /** 브라우저가 모아 보낸 읽기 결과 목록(JSON 글자)을 검사해 돌려준다. 모양이 틀리면 null */

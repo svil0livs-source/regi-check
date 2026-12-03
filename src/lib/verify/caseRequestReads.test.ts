@@ -39,3 +39,30 @@ describe("parseRegistryReadGroups (2026-11-09: 스캔본 읽기 묶음 + 글자 
     expect(parseRegistryReadGroups(JSON.stringify([[read], [read], [read], [read], [read]]))).toBeNull();
   });
 });
+
+// 2026-12-03: 표제부의 도로명주소와 「확인 필요」 까닭도 서버로 넘어가야 한다 (글자 PDF는 브라우저가 읽어 보낸다)
+describe("parseRegistryReads: 도로명주소·소재지 못 읽은 까닭 (2026-12-03)", () => {
+  it("도로명주소 칸과 까닭을 그대로 받는다", () => {
+    const withRoad = {
+      ...read,
+      properties: [
+        {
+          ...read.properties[0],
+          roadAddress: v("서울특별시 강남구 테헤란로 123"),
+          roadLocation: v("서울특별시 강남구 테헤란로"),
+          roadNumber: v("123"),
+        },
+      ],
+      addressIssue: "noAddressShape",
+    };
+    expect(parseRegistryReads(JSON.stringify([withRoad]))).toEqual([withRoad]);
+  });
+
+  it("도로명주소 칸이 없으면 예전 모양 그대로 받는다", () => {
+    expect(parseRegistryReads(JSON.stringify([read]))).toEqual([read]);
+  });
+
+  it("모르는 까닭 값은 쓰지 않는다", () => {
+    expect(parseRegistryReads(JSON.stringify([{ ...read, addressIssue: "기타" }]))).toEqual([read]);
+  });
+});

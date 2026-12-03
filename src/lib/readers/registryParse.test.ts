@@ -1,6 +1,11 @@
 // 등기부 표 해석 시험 (Tesseract가 읽은 줄 모양을 흉내 낸 글자로, 외부 서비스 없이)
 import { describe, expect, it } from "vitest";
-import { ADDRESS_LOT_RE, fuzzyIncludes, parseRegistryLines, valueConfidence, type ParseLine } from "./registryParse";
+import { fuzzyIncludes, parseRegistryLines, valueConfidence, type ParseLine } from "./registryParse";
+import { extractSiteAddress } from "./siteAddress";
+
+/** 부동산 표시 4칸만 (도로명주소 칸은 따로 본다) */
+const prop4 = (p: { location: { text: string | null; uncertain: boolean }; lotNumber: { text: string | null; uncertain: boolean }; unitNumber: { text: string | null; uncertain: boolean }; area: { text: string | null; uncertain: boolean } }) =>
+  [p.location, p.lotNumber, p.unitNumber, p.area];
 
 /** 글자마다 같은 확신도를 준 줄 (low에 든 글자는 확신도 30) */
 const L = (text: string, conf = 95, low: string[] = []): ParseLine => ({
@@ -66,13 +71,11 @@ describe("parseRegistryLines", () => {
   const r = parseRegistryLines(page());
 
   it("표제부: 1동 건물의 소재·지번, 전유부분의 호수·면적 (대지권 토지 면적은 쓰지 않음)", () => {
-    expect(r.properties).toEqual([
-      {
-        location: { text: "경기도 성남시 분당구 정자동", uncertain: false },
-        lotNumber: { text: "7", uncertain: false },
-        unitNumber: { text: "102동 제15층 제1502호", uncertain: false }, // 동은 머리줄에서 (2026-11-09)
-        area: { text: "101.23㎡", uncertain: false }, // 'ㅁㅠ'로 읽힌 ㎡
-      },
+    expect(prop4(r.properties[0])).toEqual([
+      { text: "경기도 성남시 분당구 정자동", uncertain: false },
+      { text: "7", uncertain: false },
+      { text: "102동 제15층 제1502호", uncertain: false }, // 동은 머리줄에서 (2026-11-09)
+      { text: "101.23㎡", uncertain: false }, // 'ㅁㅠ'로 읽힌 ㎡
     ]);
   });
 
@@ -275,8 +278,11 @@ describe("parseRegistryLines: 토지·일반건물 표제부", () => {
   ];
 
   it("일반건물: 소재지·지번(다음 줄)·층별 면적 전부, 호수는 빈 값", () => {
-    expect(parseRegistryLines(building()).properties).toEqual([
-      { location: { text: "서울특별시 가상구 나라동", uncertain: false }, lotNumber: { text: "123-4", uncertain: false }, unitNumber: { text: "", uncertain: false }, area: { text: "1층 51.36㎡, 2층 50.1㎡, 옥탑1층 12.0㎡", uncertain: false } },
+    expect(prop4(parseRegistryLines(building()).properties[0])).toEqual([
+      { text: "서울특별시 가상구 나라동", uncertain: false },
+      { text: "123-4", uncertain: false },
+      { text: "", uncertain: false },
+      { text: "1층 51.36㎡, 2층 50.1㎡, 옥탑1층 12.0㎡", uncertain: false },
     ]);
   });
 
@@ -398,7 +404,7 @@ describe("parseRegistryLines: 집합건물 스캔본 보완 (2026-11-13)", () =>
     expect(p.area).toEqual({ text: "174.78㎡", uncertain: false });
   });
   it("1동 건물의 지번이 여러 개면 첫 지번을 읽는다 (2026-11-16)", () => {
-    const one = (t: string) => ADDRESS_LOT_RE.exec(t)?.slice(1, 3);
+    const one = (t: string) => [extractSiteAddress(t).location, extractSiteAddress(t).lotNumber];
     expect(one("서울특별시 가나구 다라동 639, 640 마바아파트 제101동")).toEqual(["서울특별시 가나구 다라동", "639"]);
     expect(one("서울특별시 가나구 다라동 639외 1필지 마바아파트")).toEqual(["서울특별시 가나구 다라동", "639"]);
     expect(one("서울특별시 가나구 다라동 12-3")).toEqual(["서울특별시 가나구 다라동", "12-3"]);
@@ -413,5 +419,130 @@ describe("parseRegistryLines: 집합건물 스캔본 보완 (2026-11-13)", () =>
   it("을구 제목을 못 읽어도 「권리자 및 기타사항」 머리줄 뒤의 근저당권을 찾는다", () => {
     const m = parseRegistryLines(scan("1  2010년4월8일  제8층 제809호  철근콘크리트구조 80㎡", mortgage("근저당권설정"), "[ 을 :『 구 그 (낙이이피의 원리아한 사항/)")).mortgages;
     expect(m.map((x) => x.rank)).toEqual(["14"]);
+  });
+});
+
+// ── 소재지 주소 읽기 보강 (2026-12-03 사용자 요청) ──────────────────
+describe("parseRegistryLines: 소재지 주소 (2026-12-03)", () => {
+  /** 집합건물 표제부 한 벌. 1동 건물 줄만 바꿔 가며 시험한다 */
+  const page = (buildingRows: string[], header = "[집합건물] 경기도 이천시 부발읍 신둔리 123-4 예시빌라 제3층 제301호"): ParseLine[] => [
+    L(header),
+    L("【 표 제 부 】  (1동의 건물의 표시)"),
+    L("표시번호  접 수  소재지번,건물명칭 및 번호  건 물 내 역  등기원인 및 기타사항"),
+    ...buildingRows.map((r) => L(r)),
+    L("【 표 제 부 】  (전유부분의 건물의 표시)"),
+    L("1  2005년3월2일  제3층 제301호  철근콘크리트구조 59.82㎡"),
+    L("【 을  구 】  (소유권 이외의 권리에 관한 사항)"),
+  ];
+
+  it("읍·면 주소도 읽는다 (예전에는 통째로 실패)", () => {
+    expect(prop4(parseRegistryLines(page(["1  2005년3월2일  경기도 이천시 부발읍 123-4  예시빌라  철근콘크리트구조"])).properties[0]).slice(0, 2)).toEqual([
+      { text: "경기도 이천시 부발읍", uncertain: false },
+      { text: "123-4", uncertain: false },
+    ]);
+    expect(parseRegistryLines(page(["1  2005년3월2일  경기도 화성시 정남면 55  예시빌라"])).properties[0].lotNumber.text).toBe("55");
+  });
+
+  it("산 지번과 전각 숫자, 지번 꼬리 표기도 읽는다", () => {
+    const a = parseRegistryLines(page(["1  2005년3월2일  서울특별시 강남구 역삼동 산 12-4  예시빌라"])).properties[0];
+    expect([a.location.text, a.lotNumber.text]).toEqual(["서울특별시 강남구 역삼동", "산 12-4"]);
+    const b = parseRegistryLines(page(["1  2005년3월2일  경기도 이천시 부발읍 ８２５-２번지  예시빌라"])).properties[0];
+    expect(b.lotNumber.text).toBe("825-2");
+  });
+
+  it("OCR이 띄어쓰기를 놓친 줄도 읽는다", () => {
+    const p = parseRegistryLines(page(["1  2005년3월2일  경기도이천시부발읍신둔리123-4  예시빌라"])).properties[0];
+    expect(p.location.text).toBe("경기도이천시부발읍신둔리");
+    expect(p.lotNumber.text).toBe("123-4");
+  });
+
+  it("주소가 두 줄로 감겨도 읽는다", () => {
+    const p = parseRegistryLines(page(["1  2005년3월2일  경기도 이천시 부발읍", "신둔리 123-4  예시빌라  철근콘크리트구조"])).properties[0];
+    expect(prop4(p).slice(0, 2)).toEqual([
+      { text: "경기도 이천시 부발읍 신둔리", uncertain: false },
+      { text: "123-4", uncertain: false },
+    ]);
+  });
+
+  it("표제부 제목을 잘못 읽어 건물 구역이 비어도 표제부 전체에서 찾고, 머리줄로도 보완한다", () => {
+    const misread = page(["1  2005년3월2일  경기도 이천시 부발읍 신둔리 123-4  예시빌라"]).map((l) =>
+      l.text.includes("1동의 건물의 표시") ? L("【 표 제 부 】  (1둥의 김물의 표시)") : l,
+    );
+    expect(prop4(parseRegistryLines(misread).properties[0]).slice(0, 2)).toEqual([
+      { text: "경기도 이천시 부발읍 신둔리", uncertain: false },
+      { text: "123-4", uncertain: false },
+    ]);
+  });
+
+  it("표제부 주소를 아예 못 읽으면 여러 쪽에 되풀이되는 머리줄 소재지를 쓴다", () => {
+    const header = "[집합건물] 경기도 이천시 부발읍 신둔리 123-4 예시빌라 제3층 제301호";
+    const lines = page(["1  2005년3월2일  예시빌라  철근콘크리트구조"]);
+    // 쪽마다 같은 머리줄이 찍힌다 (한 등기부 안에 3번)
+    const repeated = [lines[0], lines[0], ...lines];
+    expect(parseRegistryLines(repeated).properties).toHaveLength(1);
+    const p = parseRegistryLines(repeated).properties[0];
+    expect([p.location.text, p.lotNumber.text]).toEqual(["경기도 이천시 부발읍 신둔리", "123-4"]);
+    expect(lines[0].text).toBe(header);
+  });
+
+  it("「[도로명주소] …」를 버리지 않고 함께 담는다 (비교에서 쓴다)", () => {
+    const p = parseRegistryLines(
+      page(["1  2005년3월2일  경기도 이천시 부발읍 신둔리 123-4 [도로명주소] 경기도 이천시 부발읍 예시로 12  예시빌라"]),
+    ).properties[0];
+    expect([p.location.text, p.lotNumber.text]).toEqual(["경기도 이천시 부발읍 신둔리", "123-4"]);
+    expect(p.roadAddress).toEqual({ text: "경기도 이천시 부발읍 예시로 12", uncertain: false });
+    expect(p.roadLocation).toEqual({ text: "경기도 이천시 부발읍 예시로", uncertain: false });
+    expect(p.roadNumber).toEqual({ text: "12", uncertain: false });
+  });
+
+  it("소재지를 못 읽은 까닭을 구분한다 (표제부 없음 / 주소 모양 모름)", () => {
+    expect(parseRegistryLines(page(["1  2005년3월2일  예시빌라  철근콘크리트구조"])).addressIssue).toBe("noAddressShape");
+    expect(parseRegistryLines([L("[집합건물] 경기도 이천시 부발읍 신둔리 123-4"), L("【 갑  구 】  ( 소유권에 관한 사항 )")]).addressIssue).toBe("noTitle");
+    expect(parseRegistryLines(page(["1  2005년3월2일  경기도 이천시 부발읍 123-4  예시빌라"])).addressIssue).toBeUndefined();
+  });
+});
+
+describe("parseRegistryLines: 일반건물·토지 소재지 (2026-12-03)", () => {
+  const land = (rows: string[], headers = 3): ParseLine[] => [
+    ...Array.from({ length: headers }, () => L("[토지] 경기도 이천시 부발읍 신둔리 123-4")),
+    L("【 표 제 부 】  ( 토지의 표시 )"),
+    L("표시번호  접 수  소 재 지 번  지 목  면 적  등기원인 및 기타사항"),
+    ...rows.map((r) => L(r)),
+    L("【 을  구 】  ( 소유권 이외의 권리에 관한 사항 )"),
+  ];
+
+  it("읍 주소와 산 지번을 읽는다", () => {
+    const p = parseRegistryLines(land(["1  2001년3월2일  경기도 이천시 부발읍 신둔리 산 12-4  대  82㎡"])).properties[0];
+    expect([p.location.text, p.lotNumber.text, p.area.text]).toEqual(["경기도 이천시 부발읍 신둔리", "산 12-4", "82㎡"]);
+  });
+
+  it("주소가 두 줄로 감겨도 지번이 붙은 다음 줄에서 지번을 찾는다", () => {
+    const p = parseRegistryLines(land(["1  2001년3월2일  경기도 이천시 부발읍", "신둔리 123-4  대  82㎡"])).properties[0];
+    expect([p.location.text, p.lotNumber.text]).toEqual(["경기도 이천시 부발읍 신둔리", "123-4"]);
+  });
+
+  it("도로명주소를 소재지로 바꿔 읽지 않고 따로 담는다", () => {
+    const p = parseRegistryLines(
+      land(["1  2020년1월20일  경기도 이천시 부발읍 신둔리 123-4 [도로명주소] 경기도 이천시 부발읍 예시로 12  철근콘크리트구조"]),
+    ).properties[0];
+    expect([p.location.text, p.lotNumber.text]).toEqual(["경기도 이천시 부발읍 신둔리", "123-4"]);
+    expect(p.roadAddress?.text).toBe("경기도 이천시 부발읍 예시로 12");
+  });
+});
+
+describe("parseRegistryLines: 표제부에 다른 부동산 주소가 섞여 있을 때 (2026-12-03)", () => {
+  it("표제부 제목을 못 읽었어도 머리줄 지번과 같은 소재지를 고른다", () => {
+    const header = "[집합건물] 경기도 이천시 부발읍 신둔리 123-4 예시빌라 제3층 제301호";
+    const lines = [
+      L(header),
+      L(header),
+      L("【 표 제 부 】  (1둥의 김물의 표시)"), // 제목 오독 → 구역이 비어 표제부 전체에서 찾는다
+      L("1  2005년3월2일  경기도 이천시 부발읍 신둔리 123-4  예시빌라  철근콘크리트구조"),
+      L("( 대지권의 목적인 토지의 표시 )"),
+      L("1. 경기도 이천시 부발읍 신둔리 999-9  23,100ㅠ"),
+      L("【 을  구 】  (소유권 이외의 권리에 관한 사항)"),
+    ];
+    const p = parseRegistryLines(lines).properties[0];
+    expect([p.location.text, p.lotNumber.text]).toEqual(["경기도 이천시 부발읍 신둔리", "123-4"]);
   });
 });

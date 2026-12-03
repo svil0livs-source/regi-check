@@ -160,3 +160,43 @@ describe("isBlankForm (빈 양식, 2026-11-07)", () => {
     expect(isBlankForm(f)).toBe(false);
   });
 });
+
+// ── 소재지 주소 읽기 보강 (2026-12-03 사용자 요청) ──────────────────
+describe("extractHwpFields: 소재지 주소 (2026-12-03)", () => {
+  /** 「1동의 건물의 표시」 아래 주소 줄만 바꿔 시험한다 */
+  const withAddress = (addr: string) => extractHwpFields(sample(ONE).map((p) => (/경기도 시험시 가상구 나라동 255-1/.test(p) ? `   ${addr}` : p)));
+
+  it("읍·면 주소와 산 지번을 읽는다 (예전에는 소재지·지번 모두 읽지 못함)", () => {
+    const a = withAddress("경기도 이천시 부발읍 123-4").properties[0];
+    expect([a.location.value, a.lotNumber.value]).toEqual(["경기도 이천시 부발읍", "123-4"]);
+    const b = withAddress("경기도 화성시 정남면 55").properties[0];
+    expect([b.location.value, b.lotNumber.value]).toEqual(["경기도 화성시 정남면", "55"]);
+    const c = withAddress("서울특별시 강남구 역삼동 산 12-4").properties[0];
+    expect([c.location.value, c.lotNumber.value]).toEqual(["서울특별시 강남구 역삼동", "산 12-4"]);
+  });
+
+  it("「1.」·「소재지 :」 같은 앞 접두어를 값에 넣지 않는다", () => {
+    expect(withAddress("1. 경기도 성남시 분당구 정자동 7").properties[0].location.value).toBe("경기도 성남시 분당구 정자동");
+    expect(withAddress("소재지 : 경기도 성남시 분당구 정자동 7").properties[0].location.value).toBe("경기도 성남시 분당구 정자동");
+    expect(withAddress("소재지 : 경기도 성남시 분당구 정자동 7").properties[0].lotNumber.value).toBe("7");
+  });
+
+  it("OCR이 띄어쓰기를 놓친 주소도 읽는다", () => {
+    const p = withAddress("경기도성남시분당구정자동7").properties[0];
+    expect([p.location.value, p.lotNumber.value]).toEqual(["경기도성남시분당구정자동", "7"]);
+  });
+
+  it("신청서를 도로명으로 적었으면 도로명 부분을 소재지로, 번호를 지번으로 둔다", () => {
+    const p = withAddress("경기도 이천시 부발읍 예시로 12").properties[0];
+    expect([p.location.value, p.lotNumber.value]).toEqual(["경기도 이천시 부발읍 예시로", "12"]);
+  });
+
+  it("토지·일반건물 묶음의 소재지도 같은 규칙으로 읽는다", () => {
+    const f = extractHwpFields(["위 임 장", "1. 토지", "경기도 이천시 부발읍 신둔리 산 12-4", "대 210㎡", "등기원인과 그연월일"]);
+    expect([f.properties[0].location.value, f.properties[0].lotNumber.value, f.properties[0].area.value]).toEqual([
+      "경기도 이천시 부발읍 신둔리",
+      "산 12-4",
+      "210㎡",
+    ]);
+  });
+});
