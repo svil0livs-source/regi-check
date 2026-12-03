@@ -8,6 +8,7 @@
 //   2) step=compare : { folder, fields(한글 서류 값 JSON), reads(모은 read 목록 JSON) } → { folder, summary, results }
 //      2026-11-09: reads 대신 readGroups(read 목록의 목록)도 받는다. 묶음마다 다수결한 뒤 합친다
 //      (스캔본 읽기 묶음 + 글자 PDF를 브라우저가 바로 읽은 결과. 한 건에 등기부 PDF 여러 개)
+import { guardRequest } from "@/lib/auth/server";
 import { MAX_REQUEST_BYTES, parseDocumentFields, parseImageMeta, parseRegistryReadGroups, parseRegistryReads, toPageObjects } from "@/lib/verify/caseRequest";
 import { compareCase, readCasePass } from "@/lib/verify/processCase";
 
@@ -17,6 +18,10 @@ export const maxDuration = 300;
 const bad = (error: string, status = 400) => Response.json({ error }, { status });
 
 export async function POST(request: Request) {
+  // 접속 비밀번호 없이 부르면 401 (2026-12-03)
+  const denied = await guardRequest(request);
+  if (denied) return denied;
+
   let form: FormData;
   try {
     form = await request.formData();

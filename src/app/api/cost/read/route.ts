@@ -1,6 +1,7 @@
 // 비용 청구 검증: 스캔 페이지 사진 한 장을 읽어 항목·금액만 돌려준다 (2026-11-20). 근이전 검증(/api/verify)과 따로 둔다.
 // 요청: { kind: "claim" | "receipt", page: 1부터, image: 회색조 JPEG/PNG } → { page, claim } 또는 { page, receipts }
 // 글자 PDF 페이지는 브라우저가 글자를 바로 읽으므로 여기로 오지 않는다. 사진·읽은 글자는 서버에 남기지 않는다.
+import { guardRequest } from "@/lib/auth/server";
 import { readClaimImage, readReceiptImage } from "@/lib/cost/costOcr";
 
 export const maxDuration = 300;
@@ -11,6 +12,10 @@ const MAX_IMAGE_BYTES = 4_000_000;
 const bad = (error: string, status = 400) => Response.json({ error }, { status });
 
 export async function POST(request: Request) {
+  // 접속 비밀번호 없이 부르면 401 (2026-12-03)
+  const denied = await guardRequest(request);
+  if (denied) return denied;
+
   let form: FormData;
   try {
     form = await request.formData();
