@@ -94,16 +94,23 @@ export type PartyRole = "mortgagee" | "debtor";
 
 export const PARTY_ROLES: PartyRole[] = ["mortgagee", "debtor"];
 
-/** 부동산 1개 = 4개 칸 묶음 */
+/** 부동산 1개 = 4개 칸 묶음 (+ 표제부에 함께 적힌 도로명주소) */
 export interface PropertyEntry {
   location: ExtractedValue; // 소재지
   lotNumber: ExtractedValue; // 지번
   unitNumber: ExtractedValue; // 건물 호수
   area: ExtractedValue; // 면적
+  /**
+   * 등기부 표제부에 같이 적힌 도로명주소 (2026-12-03). 신청서를 도로명으로 적은 건에서
+   * 소재지를 이 값과 맞춰 보고, 지번도 도로명의 번호와 맞춰 본다. 없으면 비어 있다.
+   */
+  roadAddress?: ExtractedValue; // 도로명주소 전체 (예: "서울특별시 강남구 테헤란로 123")
+  roadLocation?: ExtractedValue; // 번호를 뺀 도로명주소 (예: "서울특별시 강남구 테헤란로")
+  roadNumber?: ExtractedValue; // 도로명 번호 (예: "123")
 }
 
-/** 부동산 칸 4개 (세부 항목 키와 같은 이름) */
-export type PropertyFieldKey = keyof PropertyEntry;
+/** 부동산 칸 4개 (세부 항목 키와 같은 이름). 도로명주소 칸은 대조 항목이 아니라 비교에 쓰는 보조 값이다 */
+export type PropertyFieldKey = "location" | "lotNumber" | "unitNumber" | "area";
 
 export const PROPERTY_FIELD_KEYS: PropertyFieldKey[] = [
   "location",

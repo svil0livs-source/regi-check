@@ -7,6 +7,7 @@
 // 주소·지분·거래가액은 뽑지 않는다. 근저당권자·양수인의 등록번호는 앞 6자리만 뽑는다(뒷자리는 버림, 2026-11-05).
 
 import type { OcrValue, RegistryMortgage, RegistryRead, RegistryTransfer } from "./registryOcr";
+import { extractSiteAddress, extractSiteAddressFromLines, findLocationChains } from "./siteAddress";
 
 export interface ParseLine {
   text: string;
@@ -75,8 +76,7 @@ const DATE_RE = /(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일/;
 const RECEIPT_RE = /제\s*([\d/ ]{3,})\s*호/;
 // 주민·법인등록번호 (읽기 오류로 숫자가 '/'가 되기도 한다). 이 번호부터 줄 끝까지는 이름이 아니다.
 const ID_RE = /[\d/]{6}\s*-\s*[\d*/]{5,}/;
-// 지번이 여러 개면("639, 640" · "639외 1필지") 첫 지번을 읽는다: 한글 서류도 첫 지번을 적는다 (2026-11-16 실제 스캔본)
-export const ADDRESS_LOT_RE = /(\S*(?:특별시|광역시|특별자치시|특별자치도|도)\s+(?:\S+\s+){0,3}?\S+[동리가])\s+(\d+(?:-\d+)?)(?=\s|,|외|$)/;
+// 소재지 주소는 siteAddress.ts가 뽑는다 (2026-12-03). 예전의 ADDRESS_LOT_RE는 읍·면·산·도로명·무띄어쓰기에서 실패했다.
 // "층"은 "충·중·증"으로 잘못 읽히기 쉽다. 숫자 뒤 "층" 자리 글자이므로 같은 것으로 보고 "층"으로 적는다
 // 호수 숫자 앞에 글자가 붙기도 한다 (예: "제8층 제씨-809호", 2026-11-13 실제 서류)
 const UNIT_RE = /(제\s*\d+\s*[층충중증]\s*제\s*(?:[가-힣A-Za-z]{1,3}\s*-\s*)?\d+\s*)(\S)/;
@@ -93,6 +93,63 @@ function valueFrom(line: ParseLine | undefined, raw: string | undefined, confMin
   if (!line || raw === undefined) return v(null, false);
   const clean = raw.trim();
   return v(clean, extraUncertain || valueConfidence(line, clean) < confMin);
+}
+
+/** 전유부분 「제15층 제1502호」 줄: 표제부이지만 주소는 아니다 (표제부 전체에서 주소를 찾을 때 뺀다) */
+const UNIT_LINE_RE = /제\s*\d+\s*[층충중증]\s*제/u;
+
+/**
+ * 여러 줄에 걸친 값의 확신도. 값을 담은 줄에서 재고, 두 줄에 감긴 값이면 마지막 낱말이 있는 줄에서 잰다.
+ * (주소가 「경기도 성남시 분당구」 / 「정자동 7 …」 두 줄로 감긴 경우, 앞 줄만 보면 값을 못 찾아 확신도 0이 된다)
+ */
+function confidenceAcross(lines: ParseLine[], value: string): number {
+  const direct = lines.map((l) => valueConfidence(l, value)).find((c) => c > 0);
+  if (direct !== undefined) return direct;
+  const last = value.trim().split(/\s+/u).pop() ?? value;
+  return lines.reduce((best, l) => Math.max(best, valueConfidence(l, last)), 0);
+}
+
+/**
+ * 표제부 줄들에서 1동 건물의 소재지·지번(+도로명주소)을 찾는다. 소재지를 못 찾으면 null.
+ * 소재지 주소는 siteAddress.ts가 찾는다: 한 줄뿐 아니라 이웃 2~3줄을 이어 붙인 글자에서도 찾으므로
+ * 표 칸이 좁아 주소가 두 줄로 감겨도 읽는다 (2026-12-03).
+ */
+function siteFromTitle(lines: ParseLine[], confMin: number, preferLot: string | null = null): {
+  location: OcrValue;
+  lotNumber: OcrValue;
+  roadAddress: OcrValue;
+  roadLocation: OcrValue;
+  roadNumber: OcrValue;
+} | null {
+  const site = extractSiteAddressFromLines(lines.map((l) => l.text), 3, preferLot);
+  if (!site.location) return null;
+  const value = (text: string | null) => (text === null ? v(null, false) : v(text, confidenceAcross(lines, text) < confMin));
+  return {
+    location: value(site.location),
+    lotNumber: value(site.lotNumber),
+    roadAddress: value(site.roadAddress),
+    roadLocation: value(site.roadLocation),
+    roadNumber: value(site.roadNumber),
+  };
+}
+
+/**
+ * 쪽마다 되풀이되는 머리줄([집합건물]·[토지]·[건물] …)로 소재지·지번을 보완한다.
+ * 머리줄은 모든 쪽에 찍히므로 여러 번 똑같이 읽힌 것만 쓴다(headerAddress).
+ * 지번이 같을 때만 소재지를 바꾸고, 소재지가 같을 때만 지번을 채운다: 다른 부동산의 머리줄을 섞지 않게.
+ * 표제부에서 둘 다 못 읽었으면 머리줄을 그대로 쓴다 (표제부 제목을 못 읽은 집합건물의 최후 보루).
+ */
+function withHeader(location: OcrValue, lotNumber: OcrValue, header: { location: string; lot: string } | null): { location: OcrValue; lotNumber: OcrValue } {
+  if (!header) return { location, lotNumber };
+  const same = (a: string | null, b: string) => a !== null && compact(a) === compact(b);
+  if (same(lotNumber.text, header.lot) && !lotNumber.uncertain && (location.uncertain || !same(location.text, header.location))) {
+    return { location: v(header.location, false), lotNumber };
+  }
+  if (same(location.text, header.location) && !location.uncertain && (lotNumber.text === null || lotNumber.uncertain)) {
+    return { location, lotNumber: v(header.lot, false) };
+  }
+  if (location.text === null && lotNumber.text === null) return { location: v(header.location, false), lotNumber: v(header.lot, false) };
+  return { location, lotNumber };
 }
 
 /**
@@ -352,13 +409,32 @@ export function unitAreaValue(digits: string, unitOk: boolean): { text: string; 
 }
 
 /** 표제부: 1동 건물의 소재지번, 전유부분의 건물번호·면적 */
-function parseProperties(header: ParseLine | undefined, building: ParseLine[], unit: ParseLine[], confMin: number, headers: ParseLine[] = []): RegistryRead["properties"] {
-  // 1동의 건물: 소재·지번 (건물명칭·도로명주소 빼기)
-  // 페이지마다 위에 찍힌 "[집합건물] …" 머리줄은 표 내용이 아니다
-  const allLots = building.filter((line) => !/집합건물/.test(line.text)).flatMap((line) => {
-    const m = ADDRESS_LOT_RE.exec(line.text);
-    return m ? [{ location: valueFrom(line, m[1], confMin), lotNumber: valueFrom(line, m[2], confMin) }] : [];
-  });
+function parseProperties(
+  header: ParseLine | undefined,
+  building: ParseLine[],
+  unit: ParseLine[],
+  confMin: number,
+  headers: ParseLine[] = [],
+  titleLines: ParseLine[] = [],
+  headerSite: { location: string; lot: string } | null = null,
+): RegistryRead["properties"] {
+  // 1동의 건물: 소재지·지번 (건물명칭·도로명주소 빼기)
+  // 페이지마다 위에 찍힌 "[집합건물] …" 머리줄은 표 내용이 아니다 (소재지 주소는 siteAddress.ts가 뽑는다)
+  const lotLines = building.filter((l) => !/집합건물/u.test(l.text) && !/^\s*\[/u.test(l.text.trim()));
+  // 표제부 제목(「1동의 건물의 표시」)이 오독되어 건물 줄이 다른 구역에 들어가도 주소를 잃지 않게
+  // 표제부 전체(건물·전유·대지권)에서도 찾아본다. 전유부분 「제N층 제N호」 줄은 주소가 아니다 (2026-12-03)
+  const site =
+    siteFromTitle(lotLines, confMin, headerSite?.lot ?? null) ??
+    (titleLines.length ? siteFromTitle(titleLines, confMin, headerSite?.lot ?? null) : null);
+  let location = site?.location ?? v(null, false);
+  let lotNumber = site?.lotNumber ?? v(null, false);
+  // 머리줄([집합건물] …) 소재지·지번으로 보완: 표제부를 아예 못 읽었거나 지번을 못 믿을 때 (2026-12-03)
+  ({ location, lotNumber } = withHeader(location, lotNumber, headerSite));
+  const road = {
+    roadAddress: site?.roadAddress ?? v(null, false),
+    roadLocation: site?.roadLocation ?? v(null, false),
+    roadNumber: site?.roadNumber ?? v(null, false),
+  };
   // 전유부분: 건물번호와 면적
   const allUnits = unit.flatMap((line) => {
     const u = UNIT_RE.exec(line.text);
@@ -386,10 +462,9 @@ function parseProperties(header: ParseLine | undefined, building: ParseLine[], u
 
   // 등기부 하나에 전유부분은 하나다. 표시가 바뀌어 줄이 여러 개면(글자 PDF는 취소선을 알 수 없음) 마지막이 지금 표시다 (2026-11-09)
   const units = allUnits.slice(-1);
-  const lots = allLots.slice(-1);
   // 표의 호수를 깨끗이 읽지 못했으면, 같은 등기부 머리줄([집합건물] …)의 호수를 쓴다
   const headerUnit = header ? UNIT_RE.exec(header.text) : null;
-  const n = Math.max(lots.length, units.length);
+  const n = Math.max(1, units.length);
   const out: RegistryRead["properties"] = [];
   for (let i = 0; i < n; i++) {
     let unitNumber = units[i]?.unitNumber ?? v(null, false);
@@ -404,10 +479,11 @@ function parseProperties(header: ParseLine | undefined, building: ParseLine[], u
     const dong = (mine.find((d) => !d.dong.uncertain) ?? mine[0])?.dong;
     if (dong?.text && unitNumber.text) unitNumber = v(`${dong.text} ${unitNumber.text}`, unitNumber.uncertain || dong.uncertain);
     out.push({
-      location: lots[i]?.location ?? v(null, false),
-      lotNumber: lots[i]?.lotNumber ?? v(null, false),
+      location,
+      lotNumber,
       unitNumber,
       area: units[i]?.area ?? v(null, false),
+      ...road,
     });
   }
   return out;
@@ -441,35 +517,49 @@ function displayRows(section: ParseLine[]): ParseLine[][] {
   return blocks(body, (l) => cells(l.text).some(isAddress));
 }
 
-/** 표시 줄 첫 줄의 소재지 칸: 표시번호·접수 날짜를 뺀 첫 주소 칸 */
-function plainLocation(row: ParseLine[], confMin: number): { location: OcrValue; lotNumber: OcrValue } {
-  const first = row[0];
-  const rest = first.text.replace(/^\s*\d+\s+/, "");
-  const cell0 = cells(rest).find((c) => /(특별시|광역시|특별자치시|특별자치도|도)\s/.test(c) || /[시군구]\s+\S+[동리가읍면]/.test(c));
-  if (!cell0) return { location: v(null, false), lotNumber: v(null, false) };
-  // 스캔본 건물 표제부는 소재지번 칸에 "[도로명주소] …"가 이어져 온다: 대괄호부터는 뺀다 (2026-11-10)
-  const cell = cell0.replace(/\s*\[.*$/, "").trim() || cell0;
-  // 소재지와 지번이 한 칸에 있으면 나누고, 아니면 다음 줄들의 첫 칸에서 지번을 찾는다
-  const same = /^(.*[동리가읍면로])\s+((?:산\s*)?\d+(?:-\d+)?)(?:번지)?$/.exec(cell);
-  if (same) return { location: valueFrom(first, same[1], confMin), lotNumber: valueFrom(first, same[2], confMin) };
+/**
+ * 표시 줄의 소재지·지번 (+도로명주소).
+ * 소재지 주소는 siteAddress.ts가 찾는다: 표시번호·접수일이 앞에 있어도, 소재지와 지번이 다른 줄로 나뉘어 있어도,
+ * OCR이 띄어쓰기를 놓쳤거나 읍·면·산 지번이어도 읽는다 (2026-12-03).
+ */
+function plainLocation(row: ParseLine[], confMin: number): {
+  location: OcrValue;
+  lotNumber: OcrValue;
+  roadAddress: OcrValue;
+  roadLocation: OcrValue;
+  roadNumber: OcrValue;
+} {
+  const empty = { location: v(null, false), lotNumber: v(null, false), roadAddress: v(null, false), roadLocation: v(null, false), roadNumber: v(null, false) };
+  // 스캔본 건물 표제부는 소재지번 칸에 "[도로명주소] …"가 이어져 온다: 주소 추출기가 표시를 보고 따로 뽑는다 (2026-11-10, 2026-12-03)
+  const site = extractSiteAddressFromLines(row.map((l) => l.text));
+  const value = (text: string | null) => (text === null ? v(null, false) : v(text, confidenceAcross(row, text) < confMin));
+  if (site.location) return { location: value(site.location), lotNumber: value(site.lotNumber), roadAddress: value(site.roadAddress), roadLocation: value(site.roadLocation), roadNumber: value(site.roadNumber) };
+  // 소재지 사슬은 읽혔는데 지번이 다음 줄 첫 칸에 따로 있는 경우 (예: 「… 나라동  철근콘크리트구조」 / 「123-4 시험빌라1동 …」)
+  // 도로명(…로·길)은 소재지가 아니므로 뒤로 민다 (같은 표제부에 「[도로명주소] 서울특별시 가상구 나라로1길 2」가 있어도 소재지를 도로명으로 바꾸지 않게)
+  const chains = findLocationChains(row.map((l) => l.text.replace(/^\s*\d+\s+/u, "")).join("   "));
+  const chain = chains.find((c) => !/(?:로|길)$/u.test(c.chain.replace(/\s+/gu, ""))) ?? chains[0];
+  if (!chain) return empty;
+  const location = v(chain.chain, confidenceAcross(row, chain.chain) < confMin);
   for (const line of row.slice(1)) {
-    const lot = cells(line.text).map((c) => c.split(/\s+/)[0]).find((c) => LOT_CELL_RE.test(c));
-    if (lot) return { location: valueFrom(first, cell, confMin), lotNumber: valueFrom(line, lot.replace(/번지$/, ""), confMin) };
+    const lot = cells(line.text).map((c) => c.split(/\s+/u)[0]).find((c) => LOT_CELL_RE.test(c));
+    if (lot) return { ...empty, location, lotNumber: v(lot.replace(/번지$/u, ""), valueConfidence(line, lot) < confMin) };
   }
-  return { location: valueFrom(first, cell, confMin), lotNumber: v(null, false) };
+  return { ...empty, location };
 }
 
 /**
- * 쪽마다 맨 위에 되풀이되는 머리줄 "[토지] 경기도 가상시 나라동 123-4"에서 소재지·지번을 찾는다 (2026-11-10 실제 스캔본).
- * 확신 있게 읽은 머리줄 가운데 똑같은 것이 2번 이상이고 다른 것보다 많을 때만 쓴다.
+ * 쪽마다 맨 위에 되풀이되는 머리줄("[토지] 경기도 가상시 나라동 123-4", "[집합건물] … 정자동 7 …")에서 소재지·지번을 찾는다.
+ * 머리줄은 모든 쪽에 찍히므로 여러 번 똑같이 읽힌 것만 믿는다: 확신 있게 읽은 머리줄 가운데 똑같은 것이 2번 이상이고 다른 것보다 많을 때만 쓴다.
+ * 집합건물에도 쓴다 — 표제부 제목을 못 읽었을 때의 최후 보루 (2026-12-03).
  */
 function headerAddress(lines: ParseLine[], confMin: number): { location: string; lot: string } | null {
   const count = new Map<string, number>();
   for (const l of lines) {
-    const m = /^\s*\[\S{1,4}\]\s*(.*[동리가읍면로])\s+((?:산\s*)?\d+(?:-\d+)?)(?=\s|$)/.exec(l.text);
-    if (!m || !/(특별시|광역시|특별자치시|특별자치도|도|시|군|구)\s/.test(m[1])) continue;
-    if (valueConfidence(l, m[1].trim()) < confMin || valueConfidence(l, m[2]) < confMin) continue;
-    const key = `${m[1].trim().replace(/\s+/g, " ")}\u0000${compact(m[2])}`;
+    if (!/^\s*\[\S{1,6}\]/u.test(l.text)) continue;
+    const site = extractSiteAddress(l.text);
+    if (!site.location || !site.lotNumber) continue;
+    if (valueConfidence(l, site.location) < confMin || valueConfidence(l, site.lotNumber) < confMin) continue;
+    const key = `${site.location}\u0000${compact(site.lotNumber)}`;
     count.set(key, (count.get(key) ?? 0) + 1);
   }
   const [top, second] = [...count.entries()].sort((a, b) => b[1] - a[1]);
@@ -483,12 +573,12 @@ function parsePlainProperty(kind: "plainBuilding" | "plainLand", section: ParseL
   const rows = displayRows(section);
   const row = rows[rows.length - 1];
   if (!row) return null;
-  let { location, lotNumber } = plainLocation(row, confMin);
+  const { location: readLocation, lotNumber: readLot, roadAddress, roadLocation, roadNumber } = plainLocation(row, confMin);
+  let location = readLocation;
+  let lotNumber = readLot;
   // 표제부 줄의 지번이 머리줄 지번과 같으면 같은 부동산이다: 소재지를 못 믿거나 머리줄과 다르게 읽었으면 여러 쪽에서 똑같이 읽은 머리줄 것을 쓴다
-  const same = (a: string | null, b: string) => a !== null && compact(a) === compact(b);
-  if (header && same(lotNumber.text, header.lot) && !lotNumber.uncertain && (location.uncertain || !same(location.text, header.location))) location = v(header.location, false);
-  // 소재지는 확실히 같은데 지번을 못 읽었거나 못 믿으면 머리줄 지번을 쓴다
-  else if (header && same(location.text, header.location) && !location.uncertain && (lotNumber.text === null || lotNumber.uncertain)) lotNumber = v(header.lot, false);
+  ({ location, lotNumber } = withHeader(location, lotNumber, header));
+  const road = { roadAddress, roadLocation, roadNumber };
   let area: OcrValue = v(null, false);
   if (kind === "plainLand") {
     for (const line of row) {
@@ -516,7 +606,7 @@ function parsePlainProperty(kind: "plainBuilding" | "plainLand", section: ParseL
     }
     if (floors.length) area = { text: floors.map((f) => f.text).join(", "), uncertain: floors.some((f) => f.uncertain) };
   }
-  return { location, lotNumber, unitNumber: v("", false), area };
+  return { location, lotNumber, unitNumber: v("", false), area, ...road };
 }
 
 /**
@@ -548,7 +638,10 @@ export function parseRegistryLines(lines: ParseLine[], confMin = DEFAULT_CONF_MI
   if (chunks.length > 1) {
     // 부동산은 등기부마다, 소유자·근저당권은 모든 줄에서 (같은 근저당권이 여러 등기부에 나오면 대조에서 한 건으로 본다)
     const reads = chunks.map((c) => parseOneRegistry(c, confMin));
-    return { properties: reads.flatMap((r) => r.properties), owners: reads.flatMap((r) => r.owners), mortgages: reads.flatMap((r) => r.mortgages) };
+    const properties = reads.flatMap((r) => r.properties);
+    // 소재지를 못 읽은 까닭을 남긴다 (다수결 투표 전에 쓴다)
+    const addressIssue = properties.length === 0 ? undefined : properties.every((p) => p.location.text === null) ? reads.find((r) => r.addressIssue)?.addressIssue ?? "noAddressShape" : undefined;
+    return { properties, owners: reads.flatMap((r) => r.owners), mortgages: reads.flatMap((r) => r.mortgages), addressIssue };
   }
   return parseOneRegistry(lines, confMin);
 }
@@ -566,24 +659,37 @@ function parseOneRegistry(lines: ParseLine[], confMin: number): RegistryRead {
     bySection[current].push(line);
   }
   const header = bySection.none.find((l) => /집합건물\]/.test(l.text) && UNIT_RE.test(l.text));
+  const headerSite = headerAddress(lines, confMin);
+  // 표제부 구역 전부: 제목(「1동의 건물의 표시」)을 잘못 읽어 줄이 어느 구역에도 안 들어가도 주소를 찾을 수 있게 (2026-12-03)
+  // 갑구·을구가 시작되기 전의 줄만 본다 (당사자 주소를 부동산 소재지로 삼지 않게)
+  const rightsStart = lines.findIndex((l) => bySection.gap.includes(l) || bySection.eul.includes(l));
+  const head = rightsStart === -1 ? lines : lines.slice(0, rightsStart);
+  const titleLines = head.filter((l) => !/집합건물/u.test(l.text) && !/^\s*\[/u.test(l.text.trim()) && !UNIT_LINE_RE.test(l.text));
   // 갑구·을구 제목 글자를 잘못 읽으면 줄이 엉뚱한 구역에 들어가므로, 근저당권은 표제부를 뺀 모든 줄에서 순서대로 찾는다
   const titles = new Set([...bySection.building, ...bySection.land, ...bySection.unit, ...bySection.landRight, ...bySection.plainBuilding, ...bySection.plainLand]);
   const rest = lines.filter((l) => !titles.has(l));
   // 토지·일반건물 등기부: 표제부 하나 = 부동산 하나
-  const plain = (["plainBuilding", "plainLand"] as const).flatMap((k) => (bySection[k].length ? [parsePlainProperty(k, bySection[k], confMin, headerAddress(lines, confMin))] : [])).filter((p) => p !== null);
+  const plain = (["plainBuilding", "plainLand"] as const).flatMap((k) => (bySection[k].length ? [parsePlainProperty(k, bySection[k], confMin, headerSite)] : [])).filter((p) => p !== null);
   if (plain.length && !bySection.unit.length) {
-    return { properties: plain, owners: parseOwners(bySection.gap, confMin), mortgages: parseMortgages(rest, confMin) };
+    const addressIssue = plain.every((p) => p.location.text === null) ? ("noAddressShape" as const) : undefined;
+    return { properties: plain, owners: parseOwners(bySection.gap, confMin), mortgages: parseMortgages(rest, confMin), addressIssue };
   }
+  const properties = parseProperties(
+    header,
+    bySection.building,
+    [...bySection.unit, ...bySection.land, ...bySection.landRight].filter((l) => !/집합건물/.test(l.text)),
+    confMin,
+    lines.filter((l) => /집합건물\]/.test(l.text)),
+    titleLines,
+    headerSite,
+  );
+  // 표제부 자체를 찾지 못했는지(noTitle)와, 표제부는 찾았는데 주소 모양을 몰라봤는지(noAddressShape)를 가른다
+  const hasTitle = titleLines.length > 0 && Boolean(bySection.building.length || bySection.unit.length || bySection.land.length || bySection.landRight.length);
+  const addressIssue = properties.every((p) => p.location.text === null) ? (hasTitle ? ("noAddressShape" as const) : ("noTitle" as const)) : undefined;
   return {
-    // 전유부분 제목을 잘못 읽으면 건물번호 줄이 다른 표제부 구역에 들어간다. 머리줄을 뺀 표제부 줄 전체에서 찾는다
-    properties: parseProperties(
-      header,
-      bySection.building,
-      [...bySection.unit, ...bySection.land, ...bySection.landRight].filter((l) => !/집합건물/.test(l.text)),
-      confMin,
-      lines.filter((l) => /집합건물\]/.test(l.text)),
-    ),
+    properties,
     owners: parseOwners(bySection.gap, confMin),
     mortgages: parseMortgages(rest, confMin),
+    addressIssue,
   };
 }

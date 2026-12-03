@@ -35,9 +35,25 @@ export interface RegistryMortgage {
 }
 
 export interface RegistryRead {
-  properties: { location: OcrValue; lotNumber: OcrValue; unitNumber: OcrValue; area: OcrValue }[];
+  properties: {
+    location: OcrValue;
+    lotNumber: OcrValue;
+    unitNumber: OcrValue;
+    area: OcrValue;
+    /** 표제부에 함께 적힌 도로명주소 (2026-12-03). 없으면 text null */
+    roadAddress?: OcrValue;
+    /** 도로명주소에서 번호를 뺀 부분 (예: "서울특별시 강남구 테헤란로") */
+    roadLocation?: OcrValue;
+    /** 도로명주소의 번호 (예: "123") */
+    roadNumber?: OcrValue;
+  }[];
   owners: OcrValue[];
   mortgages: RegistryMortgage[];
+  /**
+   * 소재지를 읽지 못한 까닭 (2026-12-03). 「확인 필요」 안내 문구를 구체적으로 쓰기 위해서다.
+   * noTitle: 표제부(부동산 표시)를 찾지 못함 / noAddressShape: 표제부는 찾았는데 주소 모양을 몰라봤음
+   */
+  addressIssue?: "noTitle" | "noAddressShape";
 }
 
 export class RegistryReadError extends Error {}

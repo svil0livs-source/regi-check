@@ -10,6 +10,7 @@ import {
   type ExtractedValue,
   type FieldKey,
   type FieldResult,
+  type PropertyFieldKey,
 } from "@/types/verification";
 import type { OcrValue, RegistryMortgage, RegistryRead, RegistryTransfer } from "@/lib/readers/registryOcr";
 
@@ -164,6 +165,10 @@ export function registryToFields(reg: RegistryRead, picked: (RegistryMortgage | 
       lotNumber: toValue(p.lotNumber),
       unitNumber: toValue(p.unitNumber),
       area: toValue(p.area),
+      // 표제부에 같이 적힌 도로명주소 (2026-12-03): 읽었을 때만 넣는다
+      ...(p.roadAddress?.text || p.roadLocation?.text || p.roadNumber?.text
+        ? { roadAddress: toValue(p.roadAddress), roadLocation: toValue(p.roadLocation), roadNumber: toValue(p.roadNumber) }
+        : {}),
     })),
     mortgages: picked.map((m) => ({
       receiptNumber: toValue(m?.receiptNumber),
@@ -178,7 +183,7 @@ export function registryToFields(reg: RegistryRead, picked: (RegistryMortgage | 
 /** 한글 서류 쪽 값을 보기 좋게 합친다 (강제 결과의 한글 서류 칸에 쓰기 위해) */
 function hwpValueOf(hwp: DocumentFields, f: Forced): string | null {
   const join = (l: ExtractedValue[]) => (l.length ? l.map((v) => v.value ?? "(읽지 못함)").join(", ") : null);
-  if (PROPERTY_KEYS.includes(f.key)) return join(hwp.properties.map((p) => p[f.key as keyof DocumentFields["properties"][number]]));
+  if (PROPERTY_KEYS.includes(f.key)) return join(hwp.properties.map((p) => p[f.key as PropertyFieldKey]));
   if (f.key === "mortgagee" || f.key === "debtor") return join(hwp.parties[f.key]);
   if (f.key === "receiptNumber" || f.key === "registrationDate" || f.key === "rank") return hwp.mortgages[(f.index ?? 1) - 1]?.[f.key].value ?? null;
   if (f.key === "maxClaimAmount" || f.key === "mortgageeIdFront") return hwp[f.key].value;
@@ -212,6 +217,24 @@ function explainUnpicked(results: FieldResult[], picked: (RegistryMortgage | und
   );
 }
 
+/**
+ * 소재지를 읽지 못한 까닭을 화면 안내에 담는다 (2026-12-03).
+ * 「등기부등본에서 값을 읽지 못했습니다」만 보이면 무엇을 확인해야 할지 알 수 없어서,
+ * 표제부 자체를 못 찾았는지(noTitle) 주소 모양을 몰라봤는지(noAddressShape)를 가른다.
+ */
+const ADDRESS_ISSUE_REASONS = {
+  noTitle: "등기부등본에서 표제부(부동산 표시)를 찾지 못했습니다. 직접 확인해 주세요.",
+  noAddressShape: "등기부등본 표제부에서 주소 형태를 인식하지 못했습니다(읍·면·산 지번·도로명 등). 직접 확인해 주세요.",
+} as const;
+
+function explainAddressIssue(results: FieldResult[], reg: RegistryRead): FieldResult[] {
+  const reason = reg.addressIssue ? ADDRESS_ISSUE_REASONS[reg.addressIssue] : null;
+  if (!reason) return results;
+  return results.map((r) =>
+    r.key === "location" && r.status === "unreadable" && r.registryValue === null && r.hwpValue !== null ? { ...r, reason } : r,
+  );
+}
+
 /** 건 하나를 대조한다: 근저당권 찾기 → 항목 비교 → 고르지 못한 항목은 강제 결과로 바꾸기 */
 /** 서류 종류상 그 한글 서류에 없는 항목 (요약에서 빠진 항목으로 보지 않는다) */
 export const notInDocument = (hwp: DocumentFields): readonly FieldKey[] => (hwp.kind === "nameChange" ? NOT_IN_NAME_CHANGE : []);
@@ -236,7 +259,7 @@ function verifyAll(hwp: DocumentFields, reg: RegistryRead): FieldResult[] {
   if (reg.properties.length === 0) {
     for (const key of PROPERTY_KEYS) forced.push({ key, status: "needs_review", reason: "등기부등본에서 표제부(부동산 표시)를 찾지 못했습니다. 직접 확인해 주세요." });
   }
-  const results = explainUnpicked(compareDocuments(hwp, registryToFields(reg, picked)), picked);
+  const results = explainAddressIssue(explainUnpicked(compareDocuments(hwp, registryToFields(reg, picked)), picked), reg);
   const active = forced.filter((f) => !hwpUnreadable(hwp, f));
   if (active.length === 0) return results;
   // 강제 결과가 있는 항목(같은 key, index가 있으면 같은 index)의 비교 결과를 바꾼다
