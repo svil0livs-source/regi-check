@@ -10,11 +10,25 @@ import { assignCostFiles } from "@/lib/cost/assign";
 import { compareCaseTable } from "@/lib/cost/caseCompare";
 import { compareCosts } from "@/lib/cost/compare";
 import { cellText, ExcelReadError, isExcelName, parseClaimSheets, readWorkbook, type Sheet } from "@/lib/cost/excel";
-import { CATEGORY_LABELS, mergeClaimPages, parseClaimLines, parseReceiptPage } from "@/lib/cost/parse";
+import { CATEGORY_LABELS, parseClaimLines, parseReceiptPage } from "@/lib/cost/parse";
+import {
+  COST_PROGRESS_VERSION,
+  costRunSignature,
+  estimateRemainingMs,
+  failedPages,
+  formatDuration,
+  httpPageError,
+  mergeRunProgress,
+  NETWORK_ERROR,
+  runStats,
+  type CostPageOutcome,
+  type CostSavedProgress,
+} from "@/lib/cost/progress";
 import { filters, selectPageImages } from "@/lib/readers/pdfPages";
 import type { ParseLine } from "@/lib/readers/registryParse";
 import { fromDataTransfer } from "@/lib/upload/collectFiles";
-import { COST_STATUS_LABELS, type ClaimRead, type CostResult, type CostStatus, type PageRead, type Receipt } from "@/lib/cost/types";
+import { clearCostSession, loadCostSession, saveCostFiles, saveCostProgress, type StoredCostFile, type StoredCostFiles } from "@/lib/storage/costSessionStore";
+import { COST_STATUS_LABELS, type ClaimRead, type CostResult, type CostStatus, type Receipt } from "@/lib/cost/types";
 
 type Kind = "claim" | "receipt";
 /** scans: 페이지(1부터)마다 스캔 원본 JPEG (사진 한 장짜리 페이지만). 있으면 다시 그리지 않고 원본을 보낸다(다시 그리면 글자가 흐려짐) */
@@ -71,33 +85,115 @@ const SUMMARY_STYLE: Record<CostResult["summary"], string> = {
 /** 미리보기 작은 그림은 앞에서 이만큼만 그린다 (나머지는 「N쪽 더」) */
 const THUMB_MAX = 24;
 
+/**
+ * 영수증·청구서 쪽 읽기 (2026-12-03: 동시에 두 쪽까지 + 쪽마다 결과·실패 이유를 따로 남김).
+ * 쪽 하나가 실패해도 전체가 무너지지 않게 실패를 값으로 돌려줍니다.
+ */
+class PageReadError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 async function postPage(kind: Kind, page: number, image: Blob, signal: AbortSignal): Promise<{ claim?: ClaimRead; receipts?: Receipt[] }> {
   const form = new FormData();
   form.set("kind", kind);
   form.set("page", String(page));
   form.set("image", image, `page-${page}.jpg`);
-  const res = await fetch("/api/cost/read", { method: "POST", body: form, signal });
+  let res: Response;
+  try {
+    res = await fetch("/api/cost/read", { method: "POST", body: form, signal });
+  } catch (err) {
+    if (signal.aborted) throw err;
+    throw new PageReadError(NETWORK_ERROR, 0);
+  }
   const body = (await res.json().catch(() => null)) as { error?: string; claim?: ClaimRead; receipts?: Receipt[] } | null;
-  if (!res.ok || !body) throw new Error(body?.error ?? `서버 오류 (${res.status})`);
+  if (!res.ok || !body) throw new PageReadError(httpPageError(res.status, body?.error), res.status);
   return body;
 }
 
+/** 다시 보내 볼 만한 실패인가 (연결 실패·서버가 잠시 못 받음). 413·401은 다시 보내도 결과가 같다 */
+const retryable = (err: unknown) => !(err instanceof PageReadError) || err.status === 0 || err.status === 408 || err.status >= 500;
+
+/** 영수증·청구서 쪽 읽기를 동시에 몇 쪽까지 할지 (2026-12-03: 1쪽 → 2쪽) */
+const CONCURRENCY = 2;
+
+/** 배포본 표시: 새로 배포하면 예전 배포본에서 읽던 진행을 이어 쓰지 않는다 (next.config.ts) */
+const BUILD = process.env.NEXT_PUBLIC_BUILD_STAMP ?? "";
+
+/** 쪽 하나를 읽어 결과를 돌려준다. 실패하면 error에 상태코드·이유를 담는다 */
+async function readPage(kind: Kind, page: number, loaded: PdfLoaded, signal: AbortSignal): Promise<CostPageOutcome> {
+  let lines: ParseLine[] = [];
+  try {
+    lines = await pageTextLines(loaded.doc, page);
+  } catch {
+    lines = [];
+  }
+  if (signal.aborted) throw new DOMException("취소", "AbortError");
+  if (isTextPage(lines)) {
+    if (kind === "claim") {
+      const read = parseClaimLines(lines, page);
+      return { page, source: "text", found: read.items.length, claim: read };
+    }
+    const got = parseReceiptPage(lines, page).filter((x) => x.items.length > 0 || x.notes.length > 0);
+    return { page, source: "text", found: got.filter((x) => x.items.length > 0).length, receipts: got };
+  }
+  // 스캔 페이지: 서버에서 글자 읽기 (연결이 끊기거나 서버가 잠시 못 받으면 한 번 더)
+  let lastError = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const image = loaded.scans.get(page) ?? (await renderForOcr(loaded.doc, page));
+      const body = await postPage(kind, page, image, signal);
+      if (kind === "claim") return { page, source: "ocr", found: body.claim?.items.length ?? 0, claim: body.claim };
+      return { page, source: "ocr", found: (body.receipts ?? []).filter((x) => x.items.length > 0).length, receipts: body.receipts };
+    } catch (err) {
+      if (signal.aborted) throw err;
+      lastError = err instanceof Error ? err.message : "읽기 실패";
+      if (!retryable(err)) break;
+    }
+  }
+  return { page, source: "ocr", found: 0, error: lastError || "읽기 실패" };
+}
+
+const toStoredFile = (f: File): StoredCostFile => ({ name: f.name, type: f.type, lastModified: f.lastModified, blob: f });
+const fromStoredFile = (f: StoredCostFile) => new File([f.blob], f.name, { type: f.type, lastModified: f.lastModified });
+
+/** 진행 표시: 처리한 쪽/전체, 읽지 못한 쪽, 지금 읽는 쪽, 남은 시간 */
+type RunProgress = { done: number; total: number; failed: number; active: { kind: Kind; page: number }[]; startedAt: number; remainingMs: number | null };
+/** 「이어서 하기」로 열 수 있게 보관된 것 (파일 + 진행 상태) */
+type SavedSession = { files: StoredCostFiles; progress: CostSavedProgress };
+
 export default function CostVerifier() {
-  const [files, setFiles] = useState<Partial<Record<Kind, Loaded>>>({});
+  const [filesState, setFilesState] = useState<Partial<Record<Kind, Loaded>>>({});
+  /** 비동기 처리 중에도 최신 파일을 바로 보기 위한 값 */
+  const filesRef = useRef<Partial<Record<Kind, Loaded>>>({});
+  const setFiles = useCallback((next: Partial<Record<Kind, Loaded>>) => {
+    filesRef.current = next;
+    setFilesState(next);
+  }, []);
+  const files = filesState;
   const [fileError, setFileError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
-  const [progress, setProgress] = useState<{ kind: Kind; page: number; pages: number; how: "text" | "ocr" } | null>(null);
+  const [progress, setProgress] = useState<RunProgress | null>(null);
   const [claim, setClaim] = useState<ClaimRead | null>(null);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [result, setResult] = useState<CostResult | null>(null);
   const [viewer, setViewer] = useState<{ kind: Kind; page: number; row?: number } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const filesRef = useRef(files);
-  useEffect(() => {
-    filesRef.current = files;
-  }, [files]);
+  /** 지금 읽고 있는 진행 상태. 쪽 하나가 끝날 때마다 브라우저에 저장한다 (2026-12-03) */
+  const runRef = useRef<CostSavedProgress | null>(null);
+  const [runState, setRunState] = useState<CostSavedProgress | null>(null);
+  /** 브라우저에 보관된, 읽다 만 검증 */
+  const [saved, setSaved] = useState<SavedSession | null>(null);
+  /** 이 브라우저가 저장을 막고 있을 때(시크릿 창 등) 안내 */
+  const [storageBlocked, setStorageBlocked] = useState(false);
+  /** 진행 저장은 하나씩 차례로 (늦게 끝난 예전 저장이 최신 것을 덮지 않게) */
+  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
 
-  // 화면을 떠나면 그려 둔 그림을 버린다
+  // 화면을 떠나면 그려 둔 그림을 버린다 (보관한 진행은 남긴다: 돌아오면 이어서 읽는다)
   useEffect(
     () => () => {
       abortRef.current?.abort();
@@ -105,6 +201,40 @@ export default function CostVerifier() {
     },
     [],
   );
+
+  // 이 브라우저에 읽다 만 검증이 있으면 「이어서 하기 / 처음부터」를 물을 수 있게 불러온다
+  useEffect(() => {
+    let alive = true;
+    void loadCostSession().then((found) => {
+      if (!alive || !found) return;
+      const p = found.progress;
+      // 다른 배포본·다른 파일의 진행은 이어 쓰지 않는다
+      if (p.version !== COST_PROGRESS_VERSION || p.build !== BUILD || p.signature !== found.files.signature) {
+        void clearCostSession();
+        return;
+      }
+      setSaved(found);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  /** 진행 상태를 브라우저에 남긴다 (저장하지 못해도 읽기는 계속한다) */
+  const persist = useCallback((next: CostSavedProgress) => {
+    saveQueue.current = saveQueue.current.then(() => saveCostProgress(next)).catch(() => false);
+    return saveQueue.current;
+  }, []);
+
+  /** 이번 검증의 진행 기록을 버린다 (새 파일을 골랐거나 「처음부터」를 고를 때) */
+  const resetRun = useCallback(async () => {
+    runRef.current = null;
+    setRunState(null);
+    setProgress(null);
+    // 예전에 줄 서 있던 저장이 지운 뒤에 되살리지 않게 마저 기다린 뒤 지운다
+    await saveQueue.current.catch(() => false);
+    await clearCostSession();
+  }, []);
 
   /** 여러 파일을 한꺼번에 올림: 청구서·영수증으로 나눠 각 칸에 넣는다 */
   async function pickMany(list: File[]) {
@@ -121,147 +251,247 @@ export default function CostVerifier() {
     setFileError(a.error ?? null);
   }
 
-  async function pick(kind: Kind, file: File | undefined, keepError = false) {
-    if (!file || running) return;
-    if (!keepError) setFileError(null);
+  /** 파일 하나를 그 칸에 연다. 열지 못했으면 false */
+  async function loadFile(kind: Kind, file: File): Promise<boolean> {
     if (kind === "claim" && isExcelName(file.name)) {
       let sheets: Sheet[];
       try {
         sheets = readWorkbook(new Uint8Array(await file.arrayBuffer()));
       } catch (e) {
         setFileError(`${file.name}: ${e instanceof ExcelReadError ? e.message : "엑셀 파일을 열지 못했습니다."} 암호가 걸렸거나 손상된 파일인지 확인해 주세요.`);
-        return;
+        return false;
       }
-      release(files.claim);
+      release(filesRef.current.claim);
       setResult(null);
-      setFiles((f) => ({ ...f, claim: { type: "excel", file, sheets } }));
-      return;
+      setFiles({ ...filesRef.current, claim: { type: "excel", file, sheets } });
+      return true;
     }
     if (!isPdfFile(file)) {
       setFileError(kind === "claim" ? `청구서는 엑셀(.xlsx, .xls)이나 PDF 파일만 올릴 수 있습니다. (${file.name})` : `영수증은 PDF 파일만 올릴 수 있습니다. (${file.name})`);
-      return;
+      return false;
     }
     let doc: PdfDoc;
     try {
       doc = await openPdf(file);
     } catch {
       setFileError(`${file.name}을(를) PDF로 열지 못했습니다. 암호가 걸렸거나 손상된 파일인지 확인해 주세요.`);
-      return;
+      return false;
     }
-    release(files[kind]);
+    release(filesRef.current[kind]);
     setResult(null);
     const loaded: PdfLoaded = { type: "pdf", file, doc, pages: doc.numPages, thumbs: [], scans: scanJpegs(new Uint8Array(await file.arrayBuffer())) };
-    setFiles((f) => ({ ...f, [kind]: loaded }));
+    setFiles({ ...filesRef.current, [kind]: loaded });
     // 미리보기 그림은 하나씩 그려 붙인다
     for (let n = 1; n <= Math.min(doc.numPages, THUMB_MAX); n++) {
       try {
         const url = await renderPreview(doc, n, 180);
         loaded.thumbs.push(url);
         // 그 사이 다른 파일로 바꿨으면 붙이지 않는다 (같은 PDF인지는 doc으로 본다)
-        setFiles((f) => (isSameDoc(f[kind], doc) ? { ...f, [kind]: { ...loaded, thumbs: [...loaded.thumbs] } } : f));
+        if (isSameDoc(filesRef.current[kind], doc)) setFiles({ ...filesRef.current, [kind]: { ...loaded, thumbs: [...loaded.thumbs] } });
       } catch {
         break;
       }
       // 다른 파일로 바뀌었으면 그만 그린다
       if (filesRef.current[kind] && !isSameDoc(filesRef.current[kind], doc)) break;
     }
+    return true;
   }
 
-  async function run() {
-    const c = files.claim;
-    const r = files.receipt;
-    if (!c || !r || running) return;
+  /** 파일 하나를 골랐을 때: 새 파일이면 읽던 진행(이어하기)을 버리고 그 칸에 연다 */
+  async function pick(kind: Kind, file: File | undefined, keepError = false) {
+    if (!file || running) return;
+    if (!keepError) setFileError(null);
+    if (!(await loadFile(kind, file))) return;
+    setSaved(null);
+    setClaim(null);
+    setReceipts([]);
+    await resetRun();
+  }
+
+  /** 보관된 파일과 진행으로 이어서 읽는다 (2026-12-03) */
+  async function resumeSaved() {
+    const s = saved;
+    if (!s || running) return;
+    setSaved(null);
+    setFileError(null);
+    const okClaim = await loadFile("claim", fromStoredFile(s.files.claim));
+    const okReceipt = await loadFile("receipt", fromStoredFile(s.files.receipt));
+    if (!okClaim || !okReceipt) {
+      setFileError("이어서 하던 파일을 열지 못했습니다. 두 파일을 다시 골라 주세요.");
+      await resetRun();
+      return;
+    }
+    runRef.current = s.progress;
+    setRunState(s.progress);
+    await startRun();
+  }
+
+  /** 읽다 만 검증을 버리고 처음부터 */
+  async function discardSaved() {
+    setSaved(null);
+    await resetRun();
+  }
+
+  /**
+   * 남은 쪽을 읽고(동시에 두 쪽까지) 다 읽으면 대조한다. 쪽 하나가 끝날 때마다 진행을 브라우저에 저장한다 (2026-12-03).
+   * onlyFailed=true면 읽지 못한 쪽만 다시 읽는다.
+   */
+  async function startRun(onlyFailed = false) {
+    const c = filesRef.current.claim;
+    const r = filesRef.current.receipt;
+    // 이미 읽고 있으면 겹치지 않는다 (버튼을 빠르게 두 번 눌렀을 때)
+    if (!c || !r || abortRef.current) return;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setRunning(true);
-    setResult(null);
-    setClaim(null);
-    setReceipts([]);
-    const pageReads: Record<Kind, PageRead[]> = { claim: [], receipt: [] };
-    const claimReads: ClaimRead[] = [];
-    const allReceipts: Receipt[] = [];
-    try {
-      if (c.type === "excel") {
-        // 엑셀 청구서: 칸 값을 바로 읽는다 (글자 읽기 없음)
-        const read = parseClaimSheets(c.sheets);
-        claimReads.push(read.claim);
-        pageReads.claim.push(...read.pages);
+    setFileError(null);
+    if (!onlyFailed) {
+      setResult(null);
+      setClaim(null);
+      setReceipts([]);
+    }
+
+    const signature = costRunSignature(c.file, r.file, BUILD);
+    let run = runRef.current;
+    if (!run || run.signature !== signature) {
+      run = {
+        version: COST_PROGRESS_VERSION,
+        build: BUILD,
+        signature,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        claimPages: c.type === "pdf" ? c.pages : 0,
+        receiptPages: r.type === "pdf" ? r.pages : 0,
+        claim: [],
+        receipt: [],
+        excelClaim: null,
+        excelPages: [],
+      };
+    }
+    // 엑셀 청구서는 칸 값을 바로 읽는다 (이어할 때 이미 읽었으면 다시 읽지 않는다)
+    if (c.type === "excel" && !run.excelClaim) {
+      const read = parseClaimSheets(c.sheets);
+      run = { ...run, excelClaim: read.claim, excelPages: read.pages };
+    }
+    runRef.current = run;
+    setRunState(run);
+    // 원본 파일은 「이어서 하기」를 누를 때 바로 쓸 수 있게 이 브라우저에만 둔다
+    const filesSaved = await saveCostFiles({ signature, claim: toStoredFile(c.file), receipt: toStoredFile(r.file), savedAt: Date.now() });
+    setStorageBlocked(!filesSaved);
+    await persist(run);
+
+    // 아직 읽지 않은 쪽(실패한 쪽만 다시 읽을 때는 실패한 쪽만)을 모은다
+    const tasks: { kind: Kind; page: number }[] = [];
+    for (const [kind, loaded, outcomes] of [
+      ["claim", c, run.claim],
+      ["receipt", r, run.receipt],
+    ] as const) {
+      if (loaded.type !== "pdf") continue;
+      for (let n = 1; n <= loaded.pages; n++) {
+        const known = outcomes.find((o) => o.page === n);
+        if (onlyFailed ? !!known?.error : !known) tasks.push({ kind, page: n });
       }
-      for (const [kind, loaded] of [["claim", c], ["receipt", r]] as const) {
-        if (loaded.type !== "pdf") continue;
-        for (let n = 1; n <= loaded.pages; n++) {
-          if (ctrl.signal.aborted) throw new DOMException("취소", "AbortError");
-          let lines: ParseLine[];
-          try {
-            lines = await pageTextLines(loaded.doc, n);
-          } catch {
-            lines = [];
-          }
-          const text = isTextPage(lines);
-          setProgress({ kind, page: n, pages: loaded.pages, how: text ? "text" : "ocr" });
-          if (text) {
-            let found: number;
-            if (kind === "claim") {
-              const read = parseClaimLines(lines, n);
-              claimReads.push(read);
-              found = read.items.length;
-            } else {
-              const got = parseReceiptPage(lines, n).filter((x) => x.items.length > 0 || x.notes.length > 0);
-              allReceipts.push(...got);
-              found = got.filter((x) => x.items.length > 0).length;
-            }
-            pageReads[kind].push({ page: n, source: "text", found });
-            continue;
-          }
-          // 스캔 페이지: 서버에서 글자 읽기 (한 번 실패하면 한 번 더)
-          let error: string | undefined;
-          let found = 0;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const image = loaded.scans.get(n) ?? (await renderForOcr(loaded.doc, n));
-              const body = await postPage(kind, n, image, ctrl.signal);
-              if (kind === "claim" && body.claim) {
-                claimReads.push(body.claim);
-                found = body.claim.items.length;
-              }
-              if (kind === "receipt" && body.receipts) {
-                allReceipts.push(...body.receipts);
-                found = body.receipts.filter((x) => x.items.length > 0).length;
-              }
-              error = undefined;
-              break;
-            } catch (err) {
-              if (ctrl.signal.aborted) throw err;
-              error = err instanceof Error ? err.message : "읽기 실패";
-            }
-          }
-          pageReads[kind].push({ page: n, source: "ocr", found, ...(error ? { error } : {}) });
+    }
+
+    const total = run.claimPages + run.receiptPages;
+    const startedAt = Date.now();
+    /** 이번 실행에서 쪽마다 걸린 시간 (남은 시간을 어림하는 데 쓴다) */
+    const durations: number[] = [];
+    const active: { kind: Kind; page: number }[] = [];
+    const report = () => {
+      const state = runRef.current;
+      if (!state) return;
+      const stats = runStats(state);
+      setProgress({
+        done: stats.done,
+        total,
+        failed: stats.failed,
+        active: [...active],
+        startedAt,
+        remainingMs: estimateRemainingMs(durations, stats.pending, CONCURRENCY),
+      });
+    };
+    report();
+
+    // 대기 중인 쪽을 CONCURRENCY개씩 나눠 읽는다
+    const queue = [...tasks];
+    const worker = async () => {
+      for (;;) {
+        if (ctrl.signal.aborted) return;
+        const task = queue.shift();
+        if (!task) return;
+        active.push(task);
+        report();
+        const startedPageAt = Date.now();
+        let outcome: CostPageOutcome;
+        try {
+          const loaded = (task.kind === "claim" ? c : r) as PdfLoaded;
+          outcome = await readPage(task.kind, task.page, loaded, ctrl.signal);
+        } catch (err) {
+          active.splice(active.indexOf(task), 1);
+          if (ctrl.signal.aborted) return;
+          outcome = { page: task.page, source: "ocr", found: 0, error: err instanceof Error ? err.message : "읽기 실패" };
         }
+        active.splice(active.indexOf(task), 1);
+        // 멈췄거나 진행 기록이 지워졌으면 이 쪽 결과는 버린다
+        if (ctrl.signal.aborted) return;
+        const state = runRef.current;
+        if (!state) return;
+        durations.push(Date.now() - startedPageAt);
+        // 읽은 결과를 바로 진행 상태에 넣고 브라우저에 남긴다
+        const list = [...(task.kind === "claim" ? state.claim : state.receipt)];
+        const at = list.findIndex((o) => o.page === task.page);
+        if (at >= 0) list[at] = outcome;
+        else list.push(outcome);
+        list.sort((a, b) => a.page - b.page);
+        const updatedAt = Date.now();
+        const next: CostSavedProgress = task.kind === "claim" ? { ...state, claim: list, updatedAt } : { ...state, receipt: list, updatedAt };
+        runRef.current = next;
+        setRunState(next);
+        report();
+        // 저장은 기다리지 않는다 (다음 쪽을 바로 읽는다). 저장 순서는 saveQueue가 지킨다
+        void persist(next);
       }
-      const table = claimReads.find((x) => x.table)?.table;
-      const claimRead = table ? { ...claimReads.find((x) => x.table)!, table } : mergeClaimPages(claimReads);
-      setClaim(claimRead);
-      setReceipts(allReceipts);
-      const pagesRead = { claim: pageReads.claim, receipts: pageReads.receipt };
-      // 엑셀이 사건별 비용표(한 줄 = 사건 한 건)면 사건마다 대조한다 (2026-11-23)
-      setResult(table ? compareCaseTable({ ...claimRead, table }, allReceipts, pagesRead) : compareCosts(claimRead, allReceipts, pagesRead));
-    } catch (err) {
-      if (!(err instanceof DOMException && err.name === "AbortError")) setFileError("검증 중 오류가 났습니다. 다시 시도해 주세요.");
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, tasks.length)) }, worker));
     } finally {
       setRunning(false);
       setProgress(null);
       abortRef.current = null;
     }
+    if (ctrl.signal.aborted) return;
+
+    // 읽은 쪽들을 합쳐 대조한다
+    const state = runRef.current;
+    if (!state) return;
+    const merged = mergeRunProgress(state);
+    const table = state.excelClaim?.table;
+    const claimForCompare = merged.claim ? (table ? { ...merged.claim, table } : merged.claim) : null;
+    setClaim(merged.claim);
+    setReceipts(merged.receipts);
+    if (claimForCompare) {
+      setResult(table ? compareCaseTable({ ...claimForCompare, table }, merged.receipts, merged.pages) : compareCosts(claimForCompare, merged.receipts, merged.pages));
+    }
+    // 다 읽었고 실패한 쪽이 없으면 원본 파일까지 함께 지운다 (남은 쪽이 있으면 이어서 할 수 있게 남긴다)
+    const stats = runStats(state);
+    if (stats.pending === 0 && failedPages(state).length === 0) {
+      await saveQueue.current.catch(() => false);
+      await clearCostSession();
+    }
   }
 
   function resetAll() {
     abortRef.current?.abort();
-    for (const f of Object.values(files)) release(f);
+    for (const f of Object.values(filesRef.current)) release(f);
     setFiles({});
     setResult(null);
     setClaim(null);
     setReceipts([]);
     setFileError(null);
+    setSaved(null);
+    void resetRun();
   }
 
   function openOriginal(kind: Kind) {
@@ -275,6 +505,10 @@ export default function CostVerifier() {
   }
 
   const ready = !!files.claim && !!files.receipt;
+  const stats = runState ? runStats(runState) : null;
+  const failed = runState ? failedPages(runState) : [];
+  const savedStats = saved ? runStats(saved.progress) : null;
+  const savedPages = saved ? saved.progress.claimPages + saved.progress.receiptPages : 0;
 
   return (
     <div className="relative z-10 mx-auto w-full max-w-5xl flex-1 px-4 pb-16 pt-2 sm:px-6 md:px-12">
@@ -295,6 +529,28 @@ export default function CostVerifier() {
         </div>
 
         <BothDrop disabled={running} onFiles={(list) => void pickMany(list)} />
+
+        {/* 읽다 만 검증이 있으면 이어서 하거나 처음부터를 고른다 (2026-12-03) */}
+        {saved && savedStats && !running && !ready && (
+          <section aria-label="이어서 할 검증" className="mt-4 border border-black/20 bg-white/60 p-4">
+            <p className="eyebrow">이어서 하기</p>
+            <h2 className="mt-1 text-base font-semibold">읽다 만 검증이 있습니다</h2>
+            <p className="mt-1 break-keep text-sm text-black/65">
+              {savedPages}쪽 중 {savedStats.done}쪽을 읽었습니다{savedStats.failed > 0 && ` (읽지 못한 쪽 ${savedStats.failed})`}. 새로고침해도 읽은 쪽은 다시 읽지 않습니다.
+            </p>
+            <p className="mt-1 break-keep text-xs text-black/50">
+              청구서 {saved.files.claim.name} · 영수증 {saved.files.receipt.name}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <ChamferButton small onClick={() => void resumeSaved()}>
+                이어서 하기
+              </ChamferButton>
+              <button onClick={() => void discardSaved()} className="border border-black/30 px-3 py-1.5 text-sm transition-colors hover:border-black">
+                처음부터
+              </button>
+            </div>
+          </section>
+        )}
 
         <div className="mt-4 grid gap-4 md:grid-cols-2">
           {(["claim", "receipt"] as const).map((kind, i) => (
@@ -318,6 +574,11 @@ export default function CostVerifier() {
             {fileError}
           </p>
         )}
+        {storageBlocked && (
+          <p role="status" className="mt-4 break-keep border-l-2 border-amber-700 bg-white/60 px-4 py-3 text-sm text-amber-900">
+            이 브라우저가 저장을 막고 있어(시크릿 창 등) 읽은 내용을 이어서 할 수 없습니다. 창을 닫으면 처음부터 다시 읽어야 합니다.
+          </p>
+        )}
 
         <div className="mt-6 flex flex-wrap items-center gap-4">
           {running ? (
@@ -325,18 +586,55 @@ export default function CostVerifier() {
               멈추기
             </ChamferButton>
           ) : (
-            <ChamferButton onClick={run} disabled={!ready}>
-              {result ? "다시 검증" : "검증 시작"}
+            <ChamferButton onClick={() => void startRun()} disabled={!ready}>
+              {result ? "다시 검증" : stats && stats.pending > 0 ? `이어서 읽기 (${stats.done}/${stats.total}쪽)` : "검증 시작"}
             </ChamferButton>
           )}
           {progress && (
-            <p role="status" className="break-keep text-sm text-black/70">
-              {KIND_LABEL[progress.kind]} {progress.page} / {progress.pages}쪽 {progress.how === "text" ? "글자 바로 읽는 중" : "스캔 글자 읽는 중 (한 쪽에 30초~1분, 정확도를 위해 세 번 읽습니다)"}
-            </p>
+            <div role="status" className="min-w-56 flex-1">
+              <p className="break-keep text-sm text-black/70">
+                {progress.done} / {progress.total}쪽 처리
+                {progress.failed > 0 && ` · 읽지 못한 쪽 ${progress.failed}`}
+                {progress.remainingMs !== null && progress.done < progress.total && ` · 남은 시간 ${formatDuration(progress.remainingMs)}`}
+              </p>
+              <p className="mt-0.5 break-keep text-xs text-black/55">
+                {progress.active.length > 0
+                  ? `지금 읽는 쪽: ${progress.active.map((a) => `${KIND_LABEL[a.kind]} ${a.page}쪽`).join(" · ")}`
+                  : "다음 쪽을 준비하는 중…"}
+              </p>
+              <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-black/10" aria-hidden="true">
+                <div className="h-full rounded-full bg-black transition-[width] duration-500" style={{ width: `${progress.total ? Math.round((progress.done / progress.total) * 100) : 0}%` }} />
+              </div>
+            </div>
           )}
           {!ready && !running && <p className="text-sm text-black/50">두 파일을 모두 올리면 시작할 수 있습니다.</p>}
         </div>
       </section>
+
+      {/* 읽지 못한 쪽은 이유와 함께 따로 보여 주고, 그 쪽만 다시 읽을 수 있게 한다 (2026-12-03) */}
+      {failed.length > 0 && !running && (
+        <section aria-label="읽지 못한 쪽" className="panel mt-6 p-5 sm:p-8">
+          <h2 className="text-base font-semibold text-red-800">읽지 못한 쪽 {failed.length}쪽</h2>
+          <ul className="mt-2 divide-y divide-black/10 border-y border-black/10 text-sm">
+            {failed.map((f) => (
+              <li key={`${f.kind}-${f.page}`} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2">
+                <span className="font-medium">
+                  {KIND_LABEL[f.kind]} {f.page}쪽
+                </span>
+                <span className="text-xs text-red-800">{f.error}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-3 break-keep text-sm text-black/65">
+            이 쪽의 금액은 대조에 들어가지 않았습니다. 원본을 직접 확인하시고, 같은 쪽을 다시 읽으려면 아래 버튼을 누르세요.
+          </p>
+          <div className="mt-3">
+            <ChamferButton small onClick={() => void startRun(true)}>
+              실패한 쪽만 다시 읽기
+            </ChamferButton>
+          </div>
+        </section>
+      )}
 
       {result && claim && (
         <Results
