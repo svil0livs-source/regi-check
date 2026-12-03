@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowIcon } from "@/components/ChamferButton";
+import { useAuth } from "@/components/AuthGate";
 
 export interface NavLink {
   id: string;
@@ -24,6 +25,8 @@ export default function Navbar({ links, onLink, action, onHome }: Props) {
   const [open, setOpen] = useState(false);
   const openRef = useRef<HTMLButtonElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  // 접속 비밀번호가 걸려 있으면 오른쪽에 「잠그기」를 함께 보여 준다 (2026-12-03)
+  const { required, logout } = useAuth();
 
   /** 메뉴를 열고 닫는 한 곳: 열면 「닫기」로, 닫으면 「메뉴」로 초점을 옮긴다 */
   const setMenu = useCallback((next: boolean) => {
@@ -64,10 +67,21 @@ export default function Navbar({ links, onLink, action, onHome }: Props) {
           LEGAL VERIFY
         </Link>
 
-        <button className="nav__item" onClick={action.onClick}>
-          <span className="nav__dot" aria-hidden="true" />
-          <span className="nav__label">{action.label}</span>
-        </button>
+        <span className="flex items-center gap-3 sm:gap-5">
+          {required && (
+            <button className="nav__item" onClick={() => void logout()} aria-label="접속 잠그기 (로그아웃)" title="접속 잠그기">
+              <svg width="16" height="16" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+                <rect x="4" y="10" width="16" height="11" rx="2" />
+                <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+              </svg>
+              <span className="nav__label hidden sm:inline">잠그기</span>
+            </button>
+          )}
+          <button className="nav__item" onClick={action.onClick}>
+            <span className="nav__dot" aria-hidden="true" />
+            <span className="nav__label">{action.label}</span>
+          </button>
+        </span>
       </nav>
 
       <div id="menu" className={`menu ${open ? "is-open" : ""}`} role="dialog" aria-modal="true" aria-label="메뉴">

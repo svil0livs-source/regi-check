@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Noto_Sans_KR } from "next/font/google";
+import AuthGate from "@/components/AuthGate";
 import "./globals.css";
 
 // 한글·영문·숫자 모두 이 글꼴 하나로 그린다. 빌드할 때 사이트 안에 담겨 외부 글꼴 사이트에 기대지 않는다
@@ -18,7 +19,10 @@ export const viewport: Viewport = { themeColor: "#c2ccd3" };
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="ko" className={`${notoSansKr.variable} h-full antialiased`}>
-      <body className="min-h-full">{children}</body>
+      <body className="min-h-full">
+        {/* 접속 비밀번호가 걸려 있으면 들어가기 전에 비밀번호를 받는다 (2026-12-03) */}
+        <AuthGate>{children}</AuthGate>
+      </body>
     </html>
   );
 }
